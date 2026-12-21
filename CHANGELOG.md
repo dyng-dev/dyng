@@ -19,6 +19,13 @@ Before 0.1.0 anything may change.
   "Not planned" list (the author's decision of 2026-12-21; GOVERNANCE.md, approvals log).
   Distributed memory across nodes and HIP or SYCL backends stay not planned.
 
+### Fixed (tests only)
+
+- `parity/tests/test_release_cert.py`: the test of `label_propagation`'s release-only gate passed
+  only on a tree of the 0.4 series. Its `monkeypatch.undo()` also dropped the fixture that lets
+  these tests write certificates of any series; it now undoes its own patch only. Its assertions
+  are unchanged.
+
 ## [0.4.0] - 2026-11-28
 
 ### Summary

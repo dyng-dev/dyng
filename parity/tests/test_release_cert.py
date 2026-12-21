@@ -3620,16 +3620,20 @@ def test_the_lp_release_gate_follows_its_state(
     results, write, doc = _lp_dry(cert, bench, tmp_path)
     assert write("0.4.0", dry=False) == 1
     assert any("update[sum] (50m)" in p for p in doc()["verdict"]["problems"])
-    _set_release_gate(monkeypatch, bench, "recorded_only", "5 rounds would take more than 2 h")
-    write("0.4.0", dry=False)
-    assert not any("(50m)" in p for p in doc()["verdict"]["problems"]), doc()["verdict"]
-    perf = next(s for s in doc()["performance"] if s["suite"] == "ics26_dynlp")
-    assert perf["release_only"][0]["status"] == ("recorded only: 5 rounds would take more than 2 h")
-    assert perf["release_only"][0]["required"] is False
-    _set_release_gate(monkeypatch, bench, "recorded_only", None)
-    write("0.4.0", dry=False)
-    assert any("release_gate.reason" in p for p in doc()["verdict"]["problems"])
-    monkeypatch.undo()
+    # The gate's patch in its own context: monkeypatch.undo() would also drop fixed_driver's
+    # patches, and with them the tree's version, on every tree of another series than 0.4.
+    with monkeypatch.context() as gate:
+        _set_release_gate(gate, bench, "recorded_only", "5 rounds would take more than 2 h")
+        write("0.4.0", dry=False)
+        assert not any("(50m)" in p for p in doc()["verdict"]["problems"]), doc()["verdict"]
+        perf = next(s for s in doc()["performance"] if s["suite"] == "ics26_dynlp")
+        assert perf["release_only"][0]["status"] == (
+            "recorded only: 5 rounds would take more than 2 h"
+        )
+        assert perf["release_only"][0]["required"] is False
+        _set_release_gate(gate, bench, "recorded_only", None)
+        write("0.4.0", dry=False)
+        assert any("release_gate.reason" in p for p in doc()["verdict"]["problems"])
     # With the reading taken (the release's execution), the gated state certifies its row.
     results2, write2, doc2 = _lp_dry(cert, bench, tmp_path / "with", release_only=True)
     write2("0.4.0", dry=False)
