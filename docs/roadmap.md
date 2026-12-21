@@ -185,13 +185,15 @@ with no change to the library.
 
 ## 0.5.0: multi-GPU support (in design)
 
-The main item, by the author's decision of 2026-12-21 (GOVERNANCE.md, approvals log):
+The main item is **multi-GPU support**, by the author's decision of 2026-12-21 (GOVERNANCE.md,
+approvals log). It is **in design**: nothing of it is implemented yet. 0.4.0, like every release
+before it, uses one GPU.
 
-- **Multi-GPU support for the existing algorithms** (`sssp`, `mosp`, `cycle_count`,
-  `triad_count`, `label_propagation`, `hyper_sssp`), on the GPUs of one machine. **In design:**
-  nothing of it is implemented yet, and the design, the API and the order of the algorithms are
-  still to be decided, in ADRs. The single-GPU results stay the reference, and the gates and the
-  parity rules do not change. 0.4.0, like every release before it, uses one GPU.
+- The planned scope: the existing algorithms (`sssp`, `mosp`, `cycle_count`, `triad_count`,
+  `label_propagation`, `hyper_sssp`), on the GPUs of one machine. The decision does not set this
+  scope: it is the current technical plan, and the design may still change it.
+- The design, the API and the order of the algorithms are still to be decided, in ADRs. The
+  single-GPU results stay the reference, and the gates and the parity rules do not change.
 
 After it, the items that were planned for 0.5 before that decision; they stay on the list:
 
@@ -215,8 +217,7 @@ them is assigned to a release yet.
 ## Not planned
 
 - Distributed memory across nodes, and HIP or SYCL backends: the maintainers will not build them,
-  but a contributor-led proposal is welcome (below). Several GPUs of one machine are planned (0.5.0,
-  above).
+  but a contributor-led proposal is welcome (below). Multi-GPU support is planned (0.5.0, above).
 - A general static graph analytics library: static `compute()` exists as the baseline and the
   oracle, not as a competitor to cuGraph or Gunrock.
 - Graph databases, persistence and transactions.
@@ -233,7 +234,7 @@ them is assigned to a release yet.
 
 Each algorithm below starts with the
 [new algorithm](https://github.com/dyng-dev/dyng/issues/new?template=new_algorithm.yml) issue
-form, and a backend with the
+form, and a backend or distributed memory with the
 [feature request](https://github.com/dyng-dev/dyng/issues/new?template=feature.yml) form; the
 `good first issue` labels mark smaller entry points ({doc}`developer/labels`):
 
@@ -244,5 +245,6 @@ form, and a backend with the
 - new dynamic algorithms: k-core, connected components, PageRank, BFS;
 - an OpenMP backend for an algorithm that has only a sequential one (`label_propagation`: 0.5 or
   later, if contributed); new file readers;
-- a HIP backend (a new backend tag next to `sequential`, `openmp` and `cuda`): the maintainers
-  review and maintain a contributor-led backend, but will not write one.
+- a HIP or SYCL backend (a new backend tag next to `sequential`, `openmp` and `cuda`): the
+  maintainers review and maintain a contributor-led backend, but will not write one;
+- distributed memory across nodes: the maintainers will not build it; start with a proposal.
