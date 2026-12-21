@@ -8,6 +8,17 @@ Before 0.1.0 anything may change.
 
 ## [Unreleased]
 
+### Changed
+
+- `VERSION` is 0.5.0.dev0, the development version after the 0.4.0 release.
+- The documented `find_package(dyng 0.5 REQUIRED)` (README.md, docs/getting_started/install.md and
+  the tutorial's Op consumer `ci/consumer/op.CMakeLists.txt`) follows the development version,
+  which `ci/cmake_consumer.sh` requires; a build of 0.4.0 asks for 0.4.
+- The roadmap (`docs/roadmap.md`): multi-GPU support for the existing algorithms, within one
+  machine, is the main item of 0.5 and in design; nothing of it is implemented yet. It leaves the
+  "Not planned" list (the author's decision of 2026-12-21; GOVERNANCE.md, approvals log).
+  Distributed memory across nodes and HIP or SYCL backends stay not planned.
+
 ## [0.4.0] - 2026-11-28
 
 ### Summary
