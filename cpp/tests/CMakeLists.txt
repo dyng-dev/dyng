@@ -1826,6 +1826,68 @@ if(DYNG_MUTATION_TESTS)
   )
 endif()
 
+# The row accessor of the lean engines (util/row_access.cuh, ADR 0122): one set of checks against a
+# host model (util/row_access_model.hpp), on the host and in device kernels. row_access_probe.cu
+# holds the pairs of kernels, through the accessor and by hand, whose machine code is compared.
+dyng_add_test(
+  NAME dyng_row_access_tests
+  SOURCES util/row_access_test.cpp
+  LABELS cpu util
+)
+target_include_directories(dyng_row_access_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+if(DYNG_ENABLE_CUDA)
+  dyng_add_test(
+    NAME dyng_row_access_cuda_tests
+    SOURCES util/row_access_cuda_test.cu util/row_access_probe.cu
+    LABELS gpu util
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_row_access_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_row_access_cuda_tests)
+endif()
+# Its planted errors: the host test built with one DYNG_MUTATION_ROW_ACCESS_<NAME> each must fail,
+# and the control built the same way without one must pass. The accessor is a header, so no copy of
+# the library is needed. CTests row_access.mutation.<name>, labels cpu;mutation;row_access.
+if(DYNG_MUTATION_TESTS)
+  foreach(
+    _name IN
+    ITEMS control
+          id_keeps_mark
+          find_ignores_view
+          passes_swapped
+          old_sees_inserted
+          new_sees_deleted
+          offset_32
+          length_plus_one
+          no_change_is_marked
+  )
+    set(_exe dyng_row_access_mutant_${_name}_tests)
+    add_executable(${_exe} util/row_access_test.cpp)
+    target_link_libraries(
+      ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+    )
+    target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    target_compile_features(${_exe} PRIVATE cxx_std_17)
+    set(_expect pass)
+    if(NOT _name STREQUAL "control")
+      set(_expect fail)
+      string(TOUPPER "${_name}" _define)
+      target_compile_definitions(${_exe} PRIVATE DYNG_MUTATION_ROW_ACCESS_${_define}=1)
+    endif()
+    dyng_set_warnings(${_exe})
+    dyng_enable_sanitizers(${_exe})
+    add_test(NAME row_access.mutation.${_name}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=row_access.${_name} -P
+                     "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+    )
+    set_tests_properties(
+      row_access.mutation.${_name} PROPERTIES LABELS "cpu;mutation;row_access" ENVIRONMENT
+                                              "${DYNG_TEST_ENVIRONMENT}"
+    )
+  endforeach()
+endif()
+
 # CUDA core (label gpu; each test skips when no device is visible). ci/gpu_local.sh runs them on
 # GPU 1 and under compute-sanitizer memcheck.
 if(DYNG_ENABLE_CUDA)
