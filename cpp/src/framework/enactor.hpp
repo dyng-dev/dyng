@@ -88,11 +88,13 @@ struct hook_stages {
   std::string count;              ///< "<algo>.count" (AG, compute())
   std::string finalize;           ///< "<algo>.finalize"
   std::string enact_fused;        ///< "<algo>.enact_fused" (Tier B, update and compute)
-  std::string enact_lean;         ///< "<algo>.enact_lean" (the lean engine, update and compute)
   std::string recompute;          ///< "<algo>.recompute" (on_limit::fallback_recompute)
   std::string reset;              ///< "<algo>.reset" (compute())
   std::string update_function;    ///< "<algo>::update" (messages)
   std::string compute_function;   ///< "<algo>::compute" (messages)
+  /// "<algo>.enact_lean" (the lean engine, update and compute). Last: the backends read the other
+  /// names through a reference, so their object code stays the one from before this name.
+  std::string enact_lean;
 
   /**
    * @brief The names of an algorithm.
@@ -116,11 +118,11 @@ struct hook_stages {
     s.count = a + ".count";
     s.finalize = a + ".finalize";
     s.enact_fused = a + ".enact_fused";
-    s.enact_lean = a + ".enact_lean";
     s.recompute = a + ".recompute";
     s.reset = a + ".reset";
     s.update_function = a + "::update";
     s.compute_function = a + "::compute";
+    s.enact_lean = a + ".enact_lean";
     return s;
   }
 };
