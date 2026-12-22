@@ -132,7 +132,7 @@ struct small_graph_case {
 #if defined(DYNG_ALGORITHM_SSSP)
 struct sssp_case : small_graph_case {
   static constexpr const char* name = "sssp";
-  static constexpr const char* alternatives =
+  [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = false;  ///< the host backends ignore the option
   using result = dyng::sssp::result<std::int32_t>;
@@ -157,7 +157,7 @@ struct sssp_case : small_graph_case {
 #if defined(DYNG_ALGORITHM_MOSP)
 struct mosp_case : small_graph_case {
   static constexpr const char* name = "mosp";
-  static constexpr const char* alternatives =
+  [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = false;
   using result = dyng::mosp::result<std::int32_t>;
@@ -187,7 +187,7 @@ struct mosp_case : small_graph_case {
 #if defined(DYNG_ALGORITHM_CYCLE_COUNT)
 struct cycle_count_case : small_graph_case {
   static constexpr const char* name = "cycle_count";
-  static constexpr const char* alternatives = "engine::automatic or engine::fused";
+  [[maybe_unused]] static constexpr const char* alternatives = "engine::automatic or engine::fused";
   static constexpr bool checks_values = true;  ///< on every backend, compute() and set_options()
   using result = dyng::cycle_count::result;
   static result compute(const resources& res, const container& g, engine e) {
@@ -211,7 +211,7 @@ struct cycle_count_case : small_graph_case {
 #if defined(DYNG_ALGORITHM_TRIAD_COUNT)
 struct triad_count_case {
   static constexpr const char* name = "triad_count";
-  static constexpr const char* alternatives = "engine::automatic or engine::fused";
+  [[maybe_unused]] static constexpr const char* alternatives = "engine::automatic or engine::fused";
   static constexpr bool checks_values = true;
   using container = dyng::hypergraph<std::int32_t, dyng::unweighted>;
   using result = dyng::triad_count::result;
@@ -257,7 +257,7 @@ struct triad_count_case {
 #if defined(DYNG_ALGORITHM_HYPER_SSSP)
 struct hyper_sssp_case {
   static constexpr const char* name = "hyper_sssp";
-  static constexpr const char* alternatives =
+  [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = true;
   using container = dyng::hypergraph<std::int32_t, std::int32_t>;
@@ -306,7 +306,7 @@ struct hyper_sssp_case {
 template <dyng::label_propagation::schedule rule>
 struct label_propagation_case {
   static constexpr const char* name = "label_propagation";
-  static constexpr const char* alternatives =
+  [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic or engine::fused, or engine::operators with schedule::damped";
   static constexpr bool checks_values = false;
   using container = dyng::graph<std::int32_t, std::int32_t, float>;
