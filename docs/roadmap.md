@@ -16,7 +16,9 @@ stable from 0.4.0 (the author's decision of 2026-11-18), `label_propagation` is 
 the original LabelPropagation-CUDA code and `hyper_sssp` against MOSP_ESCHER, each within its
 release gates against it. The parity certificate of the release is `benchmarks/results/0.4.0/`,
 carried over from the release candidate 0.4.0rc1, which was published on TestPyPI only. The
-conda-forge packages and the aarch64 wheels are deferred beyond 0.4.0 (below).
+conda-forge packages and the aarch64 wheels are deferred beyond 0.4.0 (below). The next release is
+**0.5.0**; its main item, multi-GPU support, is in design (below), and `main` is at the
+development version 0.5.0.dev0.
 
 Before it, **0.3.0** (2026-10-29) made the dynamic hypergraph, `triad_count` (C++, Python and
 the command line) and the file formats `.hg`, `.dgb` and the triad bins at version 1 stable (the
@@ -181,21 +183,41 @@ with no change to the library.
   and the serial-path remedy of the hypergraph insert's D14 sub-regions (acknowledged by the
   author on 2026-10-23 and kept as they are; a later release may take it with its own reading).
 
+## 0.5.0: multi-GPU support (in design)
+
+The main item is **multi-GPU support**, by the author's decision of 2026-12-21 (GOVERNANCE.md,
+approvals log). It is **in design**: nothing of it is implemented yet. 0.4.0, like every release
+before it, uses one GPU.
+
+- The planned scope: the existing algorithms (`sssp`, `mosp`, `cycle_count`, `triad_count`,
+  `label_propagation`, `hyper_sssp`), on the GPUs of one machine. The decision does not set this
+  scope: it is the current technical plan, and the design may still change it.
+- The design, the API and the order of the algorithms are still to be decided, in ADRs. The
+  single-GPU results stay the reference, and the gates and the parity rules do not change.
+
+After it, the items that were planned for 0.5 before that decision; they stay on the list:
+
+- Performance tuning of `triad_count`'s OpenMP backend (0.3.0 ships incremental host engines on
+  sequential and OpenMP, an untuned transliteration of the CUDA wedge engine: the author's
+  decision of 2026-10-15).
+- More cycle modes (Read-Tarjan, time windows, temporal).
+- 64-bit hypergraph offsets.
+- ESCHER-GPU's coarse triangles (inner, outer, hybrid and hyperedge triangles over the vertex
+  graph; PLAN 11.5's old 0.4 item, one minor up by Appendix F).
+
+The entries "After 0.4.0" and "Deferred beyond 0.4.0" of the section above stay open too; none of
+them is assigned to a release yet.
+
 ## Towards 1.0
 
-- **0.5:** performance tuning of `triad_count`'s OpenMP backend (0.3.0 ships incremental host
-  engines on sequential and OpenMP, an untuned transliteration of the CUDA wedge engine: the
-  author's decision of 2026-10-15); more cycle modes (Read-Tarjan, time windows, temporal);
-  64-bit hypergraph offsets; ESCHER-GPU's coarse triangles (inner, outer, hybrid and hyperedge
-  triangles over the vertex graph; PLAN 11.5's old 0.4 item, one minor up by Appendix F).
 - **0.6:** the framework for writing update algorithms becomes public (experimental).
 - **1.0:** the API of the core and the stable algorithms is frozen. The release criterion: an
   outside contributor has added an algorithm using only the documentation.
 
 ## Not planned
 
-- Distributed memory, multi-GPU, and HIP or SYCL backends: the maintainers will not build them,
-  but a contributor-led proposal is welcome (below).
+- Distributed memory across nodes, and HIP or SYCL backends: the maintainers will not build them,
+  but a contributor-led proposal is welcome (below). Multi-GPU support is planned (0.5.0, above).
 - A general static graph analytics library: static `compute()` exists as the baseline and the
   oracle, not as a competitor to cuGraph or Gunrock.
 - Graph databases, persistence and transactions.
@@ -212,7 +234,7 @@ with no change to the library.
 
 Each algorithm below starts with the
 [new algorithm](https://github.com/dyng-dev/dyng/issues/new?template=new_algorithm.yml) issue
-form, and a backend with the
+form, and a backend or distributed memory with the
 [feature request](https://github.com/dyng-dev/dyng/issues/new?template=feature.yml) form; the
 `good first issue` labels mark smaller entry points ({doc}`developer/labels`):
 
@@ -223,6 +245,6 @@ form, and a backend with the
 - new dynamic algorithms: k-core, connected components, PageRank, BFS;
 - an OpenMP backend for an algorithm that has only a sequential one (`label_propagation`: 0.5 or
   later, if contributed); new file readers;
-- a HIP backend (a new backend tag next to `sequential`, `openmp` and `cuda`), and multi-GPU if a
-  research need appears: the maintainers review and maintain a contributor-led backend, but will
-  not write one.
+- a HIP or SYCL backend (a new backend tag next to `sequential`, `openmp` and `cuda`): the
+  maintainers review and maintain a contributor-led backend, but will not write one;
+- distributed memory across nodes: the maintainers will not build it; start with a proposal.
