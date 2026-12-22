@@ -24,6 +24,10 @@ Before 0.1.0 anything may change.
 - The framework's third pair of engine hooks, `enact_lean` and `compute_lean` (stage
   `<algo>.enact_lean`), and the conformance kit's comparison of a lean engine with the fused one
   (C4) and its budget (C8). Both are internal (docs/developer/framework.md, conformance.md).
+- `cpp/src/util/row_access.cuh`, the one way the lean engines read the rows of a graph: row ranges,
+  neighbour ids, the mark a running batch puts on an entry and which of the graphs before and after
+  the batch a reader sees, and two searches in a sorted row, over any storage that has these members
+  (ADR 0122). Internal; no engine uses it yet, and the existing engines keep their own readers.
 
 ### Changed
 

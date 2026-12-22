@@ -45,6 +45,7 @@ batch. `translate` is on the card but has no hook yet: no algorithm uses it (mos
 | `core/budget_counters.hpp` | the per-thread allocation and host-synchronization counters behind I9 |
 | `operators/execution.hpp` | `DYNG_HD`, the atomics of functors, the host executors `sequential_exec` and `openmp_exec` (0.2; see [Writing hooks with operators](#writing-hooks-with-operators)) |
 | `operators/cuda_execution.cuh` | `cuda_exec`, the CUDA executor (CUDA translation units only) |
+| `util/row_access.cuh` | how a lean engine reads rows: `compact_rows`, `marked_compact_rows`, `row_lower_bound`, `row_find` (see [Rows of the lean engines](#rows-of-the-lean-engines)) |
 
 Everything new lives in `dyng::detail::framework`. The M1b/M2 pieces keep their namespace
 `dyng::detail`: the workspace pool, `scratch_buffer`, `update_participant` and `run_update`.
@@ -200,6 +201,80 @@ or the convergence policy asks for `on_limit::fallback_recompute` and the proble
 unchanged (the strong guarantee of `update()`). The choice is kept for `after_commit` and every
 hook can read it through `ctx.chosen_engine()`; cycle_count's `count(-)` on G_t uses it to run
 the fused engine's own subtraction.
+
+## Rows of the lean engines
+
+A lean engine reads the rows of the graph through `cpp/src/util/row_access.cuh` and not through the
+arrays themselves (ADR 0122). It takes the *rows type* as a template parameter, so a storage with
+gaps between the rows, or with the marks inside the entries, is one more rows type and no change of
+an engine. The existing engines keep `util/device_csr.cuh` and `util/slack_rows.cuh`.
+
+| Member of a rows type | Meaning |
+|---|---|
+| `id_type`, `position_type` | the types of a neighbour id and of an entry's position |
+| `row(v)` | the positions of row v: `row_range {begin, end, length()}` |
+| `id(e)` | the neighbour id of entry e |
+| `marked(e)` | whether the running batch marked entry e |
+| `visible<pass, view>(v, e)` | whether entry e of row v is in the graph that `view` names |
+
+**One array of rows, two graphs.** An update needs G_t and G_{t+1} (invariant I1), and the two differ
+in few entries. So the rows hold one of them, a mark names the entries that the other one lacks, and
+a reader says which graph it wants. The mark has one meaning per pass:
+
+| | The rows hold | A mark says | `row_view::old_graph` sees | `row_view::new_graph` sees | `row_view::all` sees |
+|---|---|---|---|---|---|
+| `row_pass::deletion` | G_t | deleted | every entry | the unmarked entries | every entry |
+| `row_pass::insertion` | G_{t+1} | inserted | the unmarked entries | every entry | every entry |
+
+There are two rows types. `compact_rows<id_t, offset_t>` is a compact CSR without marks: every view
+sees every entry. `marked_compact_rows<id_t, offset_t>` adds `change_ids`, the array that a batch
+leaves beside a resident graph today: in a deletion pass the one of `mark_normalized_deletions()`, in
+an insertion pass `device_graph::insertion_ids`. A resident graph that was uploaded has no such array
+(it is empty); read it through `compact_rows`.
+
+```cpp
+// The common neighbours of s and t in the graph after the batch, during the insertion pass.
+template <typename rows_t>
+__device__ std::uint64_t common_neighbours(const rows_t rows, typename rows_t::id_type s,
+                                           typename rows_t::id_type t) {
+  constexpr auto pass = row_pass::insertion;
+  constexpr auto view = row_view::new_graph;
+  std::uint64_t count = 0;
+  const auto range = rows.row(s);
+  for (auto e = range.begin; e < range.end; ++e) {
+    typename rows_t::position_type at;  // where rows.id(e) is, or would be, in the row of t
+    if (rows.template visible<pass, view>(s, e) &&
+        row_find<pass, view>(rows, t, rows.id(e), at)) {
+      ++count;
+    }
+  }
+  return count;
+}
+```
+
+The contract:
+
+- `row_lower_bound(rows, range, target)` and `row_find<pass, view>(rows, v, target, e)` need rows
+  sorted by id without repeated ids (`row_order::sorted` with `multi_edges::forbid`); an engine that
+  searches checks the graph's properties in `begin_update`. The other members do not need it.
+  `row_lower_bound` compares ids and never looks at a mark; `row_find` returns true only for an
+  entry that the view sees, and sets `e` in every case.
+- Nothing writes to a row or its marks while a kernel reads it through the accessor, that kernel
+  included: the device reads are read-only loads (`__ldg`). An engine that marks entries does it in
+  a kernel of its own.
+- A weight is not part of a rows type. Weights are separate columns, read at the same position `e`.
+- Neither is ownership. The accessor says that an entry has a change, not which one; an engine with
+  an ownership rule looks the change up in its sorted list of changes.
+- For storage that keeps the mark in the entry the header defines the word: `row_entry`, the id in
+  bits 0 to 30 and the mark in bit 31 (`make_row_entry`, `row_id`, `row_marked`).
+
+The header also compiles for the host, so its logic is tested without a GPU:
+`cpp/tests/util/row_access_test.cpp` compares every rows type with a host model, the CTests
+`row_access.mutation.*` plant one error each and must fail, and `row_access_cuda_test.cu` runs the
+same checks in kernels. A new rows type joins `rows_under_test` in
+`cpp/tests/util/row_access_model.hpp`. `cpp/tests/util/row_access_probe.cu` holds pairs of kernels
+that do the same work through the accessor and by hand; their machine code shows that the accessor
+costs nothing.
 
 ## Writing hooks with operators
 
