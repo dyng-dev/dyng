@@ -96,6 +96,25 @@ struct has_compute_fused<
         std::declval<context&>(), std::declval<new_view<typename problem_t::container_type>>(),
         std::declval<typename problem_t::stats_type&>()))>> : std::true_type {};
 
+template <typename problem_t, typename applied_t, typename = void>
+struct has_enact_lean : std::false_type {};
+template <typename problem_t, typename applied_t>
+struct has_enact_lean<
+    problem_t, applied_t,
+    std::void_t<decltype(std::declval<problem_t&>().enact_lean(
+        std::declval<context&>(), std::declval<new_view<typename problem_t::container_type>>(),
+        std::declval<const applied_t&>(), std::declval<typename problem_t::stats_type&>()))>>
+    : std::true_type {};
+
+template <typename problem_t, typename = void>
+struct has_compute_lean : std::false_type {};
+template <typename problem_t>
+struct has_compute_lean<problem_t, std::void_t<decltype(std::declval<problem_t&>().compute_lean(
+                                       std::declval<context&>(),
+                                       std::declval<new_view<typename problem_t::container_type>>(),
+                                       std::declval<typename problem_t::stats_type&>()))>>
+    : std::true_type {};
+
 template <typename problem_t, typename = void>
 struct has_recompute : std::false_type {};
 template <typename problem_t>
@@ -111,13 +130,18 @@ struct has_over_budget
     : std::bool_constant<is_provided_v<decltype(std::declval<problem_t&>().over_budget(
           std::declval<context&>()))>> {};
 
+/// Whether a problem chooses its engine itself (select_engine): the only way to a lean engine.
+template <typename problem_t>
+struct selects_engine
+    : std::bool_constant<is_provided_v<decltype(std::declval<problem_t&>().select_engine(
+          std::declval<context&>()))>> {};
+
 /// Whether a problem decides where its fused engine runs (fused_available or select_engine).
 template <typename problem_t>
 struct decides_engine
     : std::bool_constant<is_provided_v<decltype(std::declval<problem_t&>().fused_available(
                              std::declval<context&>()))> ||
-                         is_provided_v<decltype(std::declval<problem_t&>().select_engine(
-                             std::declval<context&>()))>> {};
+                         selects_engine<problem_t>::value> {};
 
 template <typename problem_t, typename = void>
 struct has_target : std::false_type {};
@@ -207,6 +231,11 @@ constexpr bool check_update_hooks() {
                 "`return ctx.on_cuda();`) or `engine select_engine(context&)`; a fused engine "
                 "is written for one backend (PLAN 4.5.4), so engine::automatic cannot pick it "
                 "everywhere");
+  static_assert(!hook_detail::has_enact_lean<problem_t, applied_t>::value ||
+                    hook_detail::selects_engine<problem_t>::value,
+                "dyng framework: a problem with a lean engine (enact_lean) must provide `engine "
+                "select_engine(context&)`: engine::automatic never picks engine::lean, so without "
+                "it nothing can choose the lean engine");
   static_assert(!hook_detail::has_over_budget<problem_t>::value ||
                     hook_detail::has_recompute<problem_t>::value,
                 "dyng framework: a problem with its own work budget (`bool over_budget(context&)`) "
@@ -247,6 +276,11 @@ constexpr bool check_static_hooks() {
                 "dyng framework: a problem with both a Tier A engine and compute_fused must say "
                 "where its fused engine runs: provide `bool fused_available(context&)` (e.g. "
                 "`return ctx.on_cuda();`) or `engine select_engine(context&)`");
+  static_assert(!hook_detail::has_compute_lean<problem_t>::value ||
+                    hook_detail::selects_engine<problem_t>::value,
+                "dyng framework: a problem with a lean engine (compute_lean) must provide `engine "
+                "select_engine(context&)`: engine::automatic never picks engine::lean, so without "
+                "it nothing can choose the lean engine");
   if constexpr (problem_t::problem_family == family::fixed_point) {
     static_assert(hook_detail::has_loop<problem_t>::value || fused,
                   "dyng framework: compute() of a fixed_point problem needs `loop(context&, "

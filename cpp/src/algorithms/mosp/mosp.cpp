@@ -33,6 +33,7 @@
 #include "algorithms/sssp/problem.hpp"
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "framework/budgets.hpp"
 #include "framework/composition.hpp"
@@ -98,6 +99,14 @@ void expect_not_poisoned(const mosp_state<vertex_t, distance_t>& st, const char*
         "dyng: ", what,
         ": the result was left unusable by a failed update; recompute it with mosp::compute() "
         "(or import valid trees with mosp::result::from_arrays())"));
+  }
+}
+
+/// mosp has no lean engine: engine::lean is refused on cuda before anything is changed (and before
+/// the K sssp results, whose own check would name sssp).
+void expect_cuda_engine(const resources& res, const mosp::options& opt, const char* what) {
+  if (is_cuda(res) && opt.cuda_engine == engine::lean) {
+    throw_no_lean_engine(what, "mosp", "engine::automatic, engine::fused or engine::operators");
   }
 }
 
@@ -471,6 +480,7 @@ class mosp_problem final : public update_participant<vertex_t, edge_t, weight_t>
     expect_graph(g, "mosp::update");
     graph_access::expect_placement(res, g, "mosp::update");
     expect_result_placement(res, *state_, "mosp::update");
+    expect_cuda_engine(res, state_->opt, "mosp::update");
     DYNG_EXPECTS(batch.num_insertions() == 0 || batch.num_weights == g.num_weights(),
                  "mosp::update: the batch has ", batch.num_weights,
                  " weight(s) per insertion but the graph has ", g.num_weights(),
@@ -738,6 +748,7 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::from_arrays(
   detail::expect_supported_backend(res, "mosp::result::from_arrays");
   detail::expect_graph(g, "mosp::result::from_arrays");
   detail::graph_access::expect_placement(res, g, "mosp::result::from_arrays");
+  detail::expect_cuda_engine(res, opt, "mosp::result::from_arrays");
   const detail::resolved_options resolved =
       detail::resolve_options(opt, g.num_weights(), "mosp::result::from_arrays");
   const int num_k = resolved.num_objectives;
@@ -783,6 +794,7 @@ mosp::result<vertex_t> mosp_compute(const resources& res,
   scoped_stage stage(res, "mosp.compute");
   expect_graph(g, "mosp::compute");
   graph_access::expect_placement(res, g, "mosp::compute");
+  expect_cuda_engine(res, opt, "mosp::compute");
   const resolved_options resolved = resolve_options(opt, g.num_weights(), "mosp::compute");
   const std::int64_t n = g.num_vertices();
   DYNG_EXPECTS(source >= 0 && source < n, "mosp::compute: source ", source, " is out of range [0, ",

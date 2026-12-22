@@ -111,7 +111,8 @@ class context {
    * @brief The engine the enactor chose for this run (before the commit of an update, before
    *        reset() of a compute()); hooks that differ between the engines read it (for example
    *        the subtraction on G_t of an aggregate_delta problem whose fused engine has its own).
-   * @return engine::fused or engine::operators; engine::automatic before the enactor chose.
+   * @return engine::fused, engine::operators or engine::lean; engine::automatic before the enactor
+   *         chose.
    */
   [[nodiscard]] engine chosen_engine() const noexcept {
     return engine_;
@@ -119,7 +120,7 @@ class context {
 
   /**
    * @brief Record the enactor's choice of engine (the enactors call this).
-   * @param[in] e engine::fused or engine::operators.
+   * @param[in] e engine::fused, engine::operators or engine::lean.
    */
   void set_chosen_engine(engine e) noexcept {
     engine_ = e;

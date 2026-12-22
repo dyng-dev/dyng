@@ -13,6 +13,10 @@
  *     inserted edges (counted on G_{t+1}), each pair attributed to its smallest-id changed edge
  *     (ownership::min_member), so a pair whose two edges change together is counted once.
  *
+ * Both also have a lean engine (enact_lean / compute_lean, engine::lean) that keeps no list: levels
+ * by a scan of all vertices per level, pairs by a scan of the inserted edges with another rule of
+ * ownership; and levels_problem a fused one (enact_fused).
+ *
  * Both record every hook call with the graph version it saw (hook_log), and a few switches make
  * them misbehave on purpose (device errors, over-budget allocations, a view kept past the
  * commit).
@@ -154,7 +158,8 @@ struct list_frontier {
 struct levels_options {
   fw::convergence policy;  ///< the convergence policy of Step 2
   bool fused = false;      ///< select the fused engine (enact_fused / compute_fused)
-  bool automatic = false;  ///< select engine::automatic (overrides `fused`)
+  bool automatic = false;  ///< select engine::automatic (overrides `fused` and `lean`)
+  bool lean = false;       ///< select the lean engine (enact_lean / compute_lean)
   bool fused_runs = true;  ///< fused_available(): the fused engine can run in this call
   fw::budget limit = fw::budget::unchecked();  ///< the budget of the algorithm phase
   misbehaviour bad;                            ///< deliberate faults
@@ -205,6 +210,9 @@ class levels_problem : public fw::problem_base<levels_problem, fw::family::fixed
   [[nodiscard]] engine select_engine(fw::context& /*ctx*/) const noexcept {
     if (opt_.automatic) {
       return engine::automatic;
+    }
+    if (opt_.lean) {
+      return engine::lean;
     }
     return opt_.fused ? engine::fused : engine::operators;
   }
@@ -293,6 +301,19 @@ class levels_problem : public fw::problem_base<levels_problem, fw::family::fixed
     full_search(ctx, g);
   }
 
+  // ---- the lean engine ----
+  void enact_lean(fw::context& ctx, fw::new_view<graph_type> g,
+                  const fw::applied_batch<std::int32_t>& /*applied*/, levels_stats& s) {
+    log_.add("enact_lean", g.version());
+    DYNG_EXPECTS(ctx.chosen_engine() == engine::lean, "test_levels: another engine was chosen");
+    s.iterations = scan_levels(g);
+    s.affected = changed();
+  }
+  void compute_lean(fw::context& /*ctx*/, fw::new_view<graph_type> g, levels_stats& s) {
+    log_.add("compute_lean", g.version());
+    s.iterations = scan_levels(g);
+  }
+
   // ---- finish ----
   void finalize(fw::context& ctx, levels_stats& s) {
     log_.add("finalize", 0);
@@ -348,6 +369,31 @@ class levels_problem : public fw::problem_base<levels_problem, fw::family::fixed
       loop(ctx, g, in, out);
       std::swap(in, out);
     }
+  }
+
+  /// The levels without a frontier: one scan of all vertices per level. Returns the scans.
+  std::int64_t scan_levels(fw::new_view<graph_type> g) {
+    const auto csr = detail::graph_access::out_view(g.get());
+    std::fill(r_.level.begin(), r_.level.end(), -1);
+    r_.level[static_cast<std::size_t>(r_.source)] = 0;
+    std::int32_t depth = 0;
+    for (bool found = true; found; ++depth) {
+      found = false;
+      for (std::size_t u = 0; u < r_.level.size(); ++u) {
+        if (r_.level[u] != depth) {
+          continue;
+        }
+        for (auto e = csr.row_ptr[u]; e < csr.row_ptr[u + 1]; ++e) {
+          std::int32_t& level =
+              r_.level[static_cast<std::size_t>(csr.col_ind[static_cast<std::size_t>(e)])];
+          if (level < 0) {
+            level = depth + 1;
+            found = true;
+          }
+        }
+      }
+    }
+    return depth;
   }
 
   [[nodiscard]] std::int64_t changed() const {
@@ -411,9 +457,9 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
   using stats_type = pairs_stats;                         ///< the stats
   using ownership_type = fw::ownership::min_member;       ///< exactly-once rule (I2)
 
-  /// A problem for `r` (update or compute).
-  pairs_problem(pairs_result& r, hook_log& log, misbehaviour bad = {})
-      : r_(r), log_(log), bad_(bad) {}
+  /// A problem for `r` (update or compute) with the engine `e` (select_engine).
+  pairs_problem(pairs_result& r, hook_log& log, misbehaviour bad = {}, engine e = engine::automatic)
+      : r_(r), log_(log), bad_(bad), engine_(e) {}
 
   // ---- lifecycle ----
   [[nodiscard]] const void* target() const noexcept {
@@ -436,6 +482,11 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
     return false;
   }
 
+  // ---- policies ----
+  [[nodiscard]] engine select_engine(fw::context& /*ctx*/) const noexcept {
+    return engine_;
+  }
+
   // ---- Step 0: the change lists (the framework's normalized batch under as_sets) ----
   void normalize(fw::context& /*ctx*/, fw::old_view<graph_type> g,
                  const fw::requested_batch<std::int32_t, unweighted>& batch) {
@@ -454,7 +505,8 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
   // ---- count(-) on G_t, count(+) on G_{t+1} (and the full count of compute()) ----
   void count(fw::context& ctx, fw::old_view<graph_type> g, fw::internal_frontier& /*f*/, fw::sign s,
              fw::ownership::min_member /*rule*/) {
-    log_.add("count_minus", g.version());
+    // The subtraction on G_t belongs to every engine; an engine with its own reads the choice.
+    log_.add(ctx.chosen_engine() == engine::lean ? "count_minus_lean" : "count_minus", g.version());
     DYNG_EXPECTS(s == fw::sign::minus, "test_pairs: count on G_t subtracts");
     ctx.raise_device_error(bad_.device_error_before, "count(-) misbehaved");
     removed_ = owned_pairs(g.get(), deletions_);
@@ -489,6 +541,29 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
     s.removed = removed_;
     s.added = added_;
     s.affected = removed_ != added_ ? 1 : 0;
+  }
+
+  // ---- the lean engine: count(+) with another rule (the edge u -> v with u < v owns a pair) ----
+  void enact_lean(fw::context& /*ctx*/, fw::new_view<graph_type> g,
+                  const fw::applied_batch<std::int32_t>& applied, pairs_stats& s) {
+    log_.add("enact_lean", g.version());
+    const auto& ins = applied.normalized->insertions;
+    for (const auto& c : ins) {
+      const bool reverse_inserted = std::any_of(ins.begin(), ins.end(), [&c](const auto& o) {
+        return o.source == c.target && o.target == c.source;
+      });
+      if (c.source != c.target && has_edge(g.get(), c.target, c.source) &&
+          (!reverse_inserted || c.source < c.target)) {
+        ++s.added;
+      }
+    }
+    s.removed = removed_;
+    s.affected = s.removed != s.added ? 1 : 0;
+    r_.pairs += s.added - s.removed;
+  }
+  void compute_lean(fw::context& /*ctx*/, fw::new_view<graph_type> g, pairs_stats& /*s*/) {
+    log_.add("compute_lean", g.version());
+    r_.pairs = all_pairs(g.get());
   }
 
   // ---- compute() ----
@@ -535,6 +610,7 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
   pairs_result& r_;
   hook_log& log_;
   misbehaviour bad_;
+  engine engine_;
   bool computing_ = false;
   std::vector<edge> deletions_;
   std::vector<edge> insertions_;
@@ -543,9 +619,10 @@ class pairs_problem : public fw::problem_base<pairs_problem, fw::family::aggrega
 };
 
 /// compute() of the pairs fake through the static enactor.
-inline pairs_result compute_pairs(const resources& res, const graph_type& g, hook_log& log) {
+inline pairs_result compute_pairs(const resources& res, const graph_type& g, hook_log& log,
+                                  engine e = engine::automatic) {
   pairs_result r;
-  pairs_problem p(r, log);
+  pairs_problem p(r, log, {}, e);
   fw::context ctx(res, pairs_problem::name);
   fw::static_enactor<pairs_problem> enactor(p);
   (void)enactor.run(ctx, fw::new_view<graph_type>(g));

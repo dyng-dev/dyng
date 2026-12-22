@@ -86,7 +86,9 @@ struct options {
   /// persistent cooperative kernel (MOSP-CUDA's sospUpdateGpu) and throws not_supported_error on a
   /// device without cooperative launch; engine::operators runs the multi-kernel operators engine
   /// (the same bytes, on any device); engine::automatic runs the fused engine where it can and the
-  /// operators engine otherwise. A tunable: it changes the schedule, never the result.
+  /// operators engine otherwise. engine::lean (an engine that stores no derived rows) does not
+  /// exist for sssp yet: compute() and update() throw not_supported_error. A tunable: it changes
+  /// the schedule, never the result.
   engine cuda_engine = engine::automatic;
   /// O(n) checks on imported trees in result::from_arrays() (rooted at the source, no parent
   /// cycle, distances in range).
@@ -393,7 +395,8 @@ namespace dyng::sssp {
  *         objective is below 1, the graph stores no in-edges, distances could exceed 62 bits, or
  *         `g` belongs to another backend than `res`.
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         of options::cuda_engine cannot run (engine::fused without cooperative launch).
+ *         of options::cuda_engine cannot run (engine::fused without cooperative launch,
+ *         engine::lean).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (cuda backend).
  * @throws not_supported_error    if `g` does not have row_layout::compact (slotted and slack
@@ -453,7 +456,7 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         validation, if the tree has a parent cycle or (cuda) a distance outside the packing bound
  *         (then the graph was updated and `r` is left unusable).
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         of the result's options::cuda_engine cannot run (nothing is changed).
+ *         of the result's options::cuda_engine cannot run (as in compute(); nothing is changed).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (cuda backend; after the
  *         batch was applied, `r` is left unusable).

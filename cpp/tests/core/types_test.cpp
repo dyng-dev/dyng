@@ -29,6 +29,10 @@ TEST(Types, InfiniteDistanceMatchesMospDistanceInf) {
 
 TEST(Types, EnumsAreDistinct) {
   EXPECT_NE(dyng::engine::fused, dyng::engine::operators);
+  EXPECT_NE(dyng::engine::lean, dyng::engine::automatic);
+  EXPECT_NE(dyng::engine::lean, dyng::engine::fused);
+  EXPECT_NE(dyng::engine::lean, dyng::engine::operators);
+  EXPECT_EQ(static_cast<int>(dyng::engine::lean), 3);  // appended: the others keep their values
   EXPECT_NE(dyng::determinism::bitwise, dyng::determinism::tolerance);
 }
 
@@ -39,6 +43,7 @@ TEST(Types, EveryCoreEnumerationHasItsNameAsString) {
   EXPECT_EQ(dyng::to_string(dyng::engine::automatic), "automatic");
   EXPECT_EQ(dyng::to_string(dyng::engine::fused), "fused");
   EXPECT_EQ(dyng::to_string(dyng::engine::operators), "operators");
+  EXPECT_EQ(dyng::to_string(dyng::engine::lean), "lean");
   EXPECT_EQ(dyng::to_string(dyng::determinism::bitwise), "bitwise");
   EXPECT_EQ(dyng::to_string(dyng::determinism::exact_value), "exact_value");
   EXPECT_EQ(dyng::to_string(dyng::determinism::tolerance), "tolerance");

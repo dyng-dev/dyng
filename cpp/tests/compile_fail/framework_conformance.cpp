@@ -14,6 +14,9 @@
  *   DYNG_CF_NO_TARGET     a problem in run_update() without target()
  *   DYNG_CF_MIXED_TIERS   a problem with loop and enact_fused that does not say where its fused
  *                         engine runs (no fused_available, no select_engine)
+ *   DYNG_CF_LEAN_NO_SELECT          a problem with enact_lean and without select_engine: nothing
+ *                                   could choose its lean engine
+ *   DYNG_CF_COMPUTE_LEAN_NO_SELECT  the same with compute_lean
  */
 #include "framework/composition.hpp"
 #include "framework/enactor.hpp"
@@ -56,6 +59,19 @@ struct problem : fw::problem_base<problem, fw::family::fixed_point> {
             fw::internal_frontier&) {}
   void enact_fused(fw::context&, fw::new_view<graph_type>, const applied_type&, stats_type&) {}
   void compute_fused(fw::context&, fw::new_view<graph_type>, stats_type&) {}
+};
+#elif defined(DYNG_CF_LEAN_NO_SELECT) || defined(DYNG_CF_COMPUTE_LEAN_NO_SELECT)
+struct problem : fw::problem_base<problem, fw::family::fixed_point> {
+  static constexpr std::string_view name = "cf";
+  using container_type = graph_type;
+  using stats_type = ::stats_type;
+  void loop(fw::context&, fw::new_view<graph_type>, fw::internal_frontier&,
+            fw::internal_frontier&) {}
+#if defined(DYNG_CF_LEAN_NO_SELECT)
+  void enact_lean(fw::context&, fw::new_view<graph_type>, const applied_type&, stats_type&) {}
+#else
+  void compute_lean(fw::context&, fw::new_view<graph_type>, stats_type&) {}
+#endif
 };
 #elif defined(DYNG_CF_AG_NO_OWNER)
 struct problem : fw::problem_base<problem, fw::family::aggregate_delta> {

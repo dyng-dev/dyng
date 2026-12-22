@@ -18,6 +18,7 @@
 #include "algorithms/sssp/problem.hpp"
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "core/staging.hpp"
 #include "framework/composition.hpp"
@@ -199,9 +200,12 @@ bool cuda_fused_available(const resources& res) {
 /// The engine of the CUDA backend (PLAN Section 4.5.4; decision O24): engine::fused runs the
 /// fused persistent cooperative kernel and needs cooperative launch, engine::operators runs the
 /// multi-kernel operators engine anywhere, and engine::automatic runs the fused engine where it
-/// can and the operators engine otherwise. Checked before anything is changed: only engine::fused
-/// on a device without cooperative launch is rejected.
+/// can and the operators engine otherwise. Checked before anything is changed: engine::fused on a
+/// device without cooperative launch and engine::lean (sssp has no lean engine) are rejected.
 void select_cuda_engine(const resources& res, engine requested, const char* what) {
+  if (is_cuda(res) && requested == engine::lean) {
+    throw_no_lean_engine(what, "sssp", "engine::automatic, engine::fused or engine::operators");
+  }
   if (!is_cuda(res) || requested != engine::fused || cuda_fused_available(res)) {
     return;
   }

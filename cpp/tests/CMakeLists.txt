@@ -729,6 +729,8 @@ foreach(
   "aggregate_delta_without_count_minus|-DDYNG_CF_AG_NO_MINUS|count.context&, old_view"
   "participant_without_target|-DDYNG_CF_NO_TARGET|must provide `const void. target"
   "mixed_tiers_without_engine_choice|-DDYNG_CF_MIXED_TIERS|must say where its fused engine runs"
+  "enact_lean_without_select_engine|-DDYNG_CF_LEAN_NO_SELECT|lean engine .enact_lean. must provide `engine select_engine"
+  "compute_lean_without_select_engine|-DDYNG_CF_COMPUTE_LEAN_NO_SELECT|lean engine .compute_lean. must provide `engine select_engine"
 )
   string(REPLACE "|" ";" _parts "${_case}")
   list(GET _parts 0 _name)
@@ -1927,6 +1929,34 @@ if(DYNG_ENABLE_CUDA)
   )
   target_compile_definitions(dyng_compact_guard_cuda_tests PRIVATE ${_dyng_algorithm_defines}
                                                                     DYNG_TEST_CUDA=1)
+endif()
+# engine::lean as the cuda_engine option (algorithms/lean_engine_test.cpp): refused on cuda by every
+# algorithm that has the option, before anything changes, and ignored by the host backends. The
+# cases of each algorithm built here, as above; nothing to test in a build without any of the six.
+set(_dyng_engine_option_algorithms sssp mosp cycle_count triad_count label_propagation hyper_sssp)
+set(_dyng_any_engine_option OFF)
+foreach(_dyng_algorithm IN LISTS _dyng_engine_option_algorithms)
+  if(_dyng_algorithm IN_LIST _dyng_algorithms)
+    set(_dyng_any_engine_option ON)
+  endif()
+endforeach()
+if(_dyng_any_engine_option)
+  dyng_add_test(
+    NAME dyng_lean_engine_tests
+    SOURCES algorithms/lean_engine_test.cpp
+    LABELS cpu
+  )
+  target_compile_definitions(dyng_lean_engine_tests PRIVATE ${_dyng_algorithm_defines})
+  if(DYNG_ENABLE_CUDA)
+    dyng_add_test(
+      NAME dyng_lean_engine_cuda_tests
+      SOURCES algorithms/lean_engine_test.cpp
+      LABELS gpu
+      TEST_PREFIX "cuda."
+    )
+    target_compile_definitions(dyng_lean_engine_cuda_tests PRIVATE ${_dyng_algorithm_defines}
+                                                                   DYNG_TEST_CUDA=1)
+  endif()
 endif()
 foreach(_dyng_algorithm IN LISTS _dyng_algorithms)
   set(_suite "algorithms/${_dyng_algorithm}/${_dyng_algorithm}_conformance_test.cpp")

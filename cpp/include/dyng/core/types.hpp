@@ -96,13 +96,16 @@ constexpr distance_t infinite_distance() noexcept {
 
 /**
  * @brief Which update engine an algorithm uses: a fused engine (a ported paper kernel) or the
- *        composition of the framework's operators, or automatic (fused where it can run).
+ *        composition of the framework's operators, or automatic (fused where it can run). An
+ *        engine changes how a result is computed, never the result.
  * @ingroup core
  */
 enum class engine : std::uint8_t {
   automatic,  ///< the library chooses (fused when the device supports it)
   fused,      ///< hand-fused paper kernels (e.g. a persistent cooperative kernel)
   operators,  ///< the multi-kernel framework operators
+  lean,       ///< an engine that stores no derived rows (no algorithm has one yet: on cuda every
+              ///< algorithm answers not_supported_error; automatic never chooses it)
 };
 
 /**
@@ -117,7 +120,7 @@ enum class determinism : std::uint8_t {
 };
 
 /**
- * @brief The lower-case name of an engine ("automatic", "fused", "operators").
+ * @brief The lower-case name of an engine ("automatic", "fused", "operators", "lean").
  * @param[in] e The engine.
  * @return A static string naming `e` (the enumerator's name).
  * @ingroup core

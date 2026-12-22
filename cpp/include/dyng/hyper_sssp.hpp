@@ -158,8 +158,9 @@ struct options {
   /// invalidation depth always recompute).
   budget_action on_budget = budget_action::recompute;
   /// The CUDA engine: automatic and fused run MOSP_ESCHER's kernels (engine::fused);
-  /// engine::operators runs the shared sssp engine (the same results). Ignored by the sequential
-  /// backend.
+  /// engine::operators runs the shared sssp engine (the same results). engine::lean does not exist
+  /// for hyper_sssp yet: compute() and update() throw not_supported_error. Ignored by the
+  /// sequential backend.
   engine cuda_engine = engine::automatic;
   /// Check the weights against [1, 2^28] (compute(): every live hyperedge; update(): the batch's
   /// insertions, before the commit). Without the check heavier weights still give exact results
@@ -461,8 +462,9 @@ namespace dyng::hyper_sssp {
  *         (store_v2h = false), `h` belongs to another backend than `res`, or `h` was poisoned by a
  *         failed apply().
  * @throws not_supported_error    if the backend of `res` is openmp (hyper_sssp runs on
- *         sequential and cuda in 0.4; use dyng::resources::sequential()) or not built, or `h` is
- *         not slack_csr storage with its line graph (escher storage, or line_graph_policy::none).
+ *         sequential and cuda in 0.4; use dyng::resources::sequential()) or not built, on cuda
+ *         options::cuda_engine is engine::lean, or `h` is not slack_csr storage with its line
+ *         graph (escher storage, or line_graph_policy::none).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error.
  * @sync On cuda the stream is synchronized once per round of the recompute.

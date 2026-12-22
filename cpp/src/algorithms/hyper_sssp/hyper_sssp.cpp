@@ -13,6 +13,7 @@
 #include "algorithms/hyper_sssp/problem.hpp"
 #include "algorithms/hyper_sssp/virtual_endpoints.hpp"
 #include "core/budget_counters.hpp"
+#include "core/engine_checks.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
 #include "framework/enactor.hpp"
@@ -123,11 +124,13 @@ void expect_options(const hyper_sssp::options& opt, bool on_cuda, const char* wh
                    opt.on_budget == hyper_sssp::budget_action::error,
                what, ": options::on_budget holds the invalid value ",
                static_cast<int>(opt.on_budget));
-  DYNG_EXPECTS(opt.cuda_engine == engine::automatic || opt.cuda_engine == engine::fused ||
-                   opt.cuda_engine == engine::operators,
-               what, ": options::cuda_engine holds the invalid value ",
+  DYNG_EXPECTS(is_engine(opt.cuda_engine), what, ": options::cuda_engine holds the invalid value ",
                static_cast<int>(opt.cuda_engine));
-  (void)on_cuda;  // every engine runs on cuda (M11b: engine::operators, the shared sssp engine)
+  // fused (MOSP_ESCHER's kernels) and operators (M11b: the shared sssp engine) run on cuda.
+  if (on_cuda && opt.cuda_engine == engine::lean) {
+    throw_no_lean_engine(what, "hyper_sssp",
+                         "engine::automatic, engine::fused or engine::operators");
+  }
 }
 
 /// MOSP_ESCHER's block-size check of hsospUpdate and hsospRecompute (both entry points, before
