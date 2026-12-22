@@ -101,7 +101,9 @@ class Options:
             combined solve always uses the automatic width of the combined graph. Changes the
             schedule, never the result.
         cuda_engine: The CUDA engine of the K updates and the combined solve (``"automatic"``,
-            ``"fused"``, ``"operators"``); ignored by the host backends.
+            ``"fused"``, ``"operators"``); ignored by the host backends. ``"lean"`` is reserved
+            for an engine that stores no derived rows, which mosp does not have yet:
+            :class:`~dyng.NotSupportedError` on cuda.
         compute_path_costs: Compute the path costs in :func:`compute` and :func:`update`.
             :attr:`Result.path_costs` raises if it was false at the last :func:`compute` or
             :func:`update`; :meth:`Result.set_options` changes it for the next :func:`update`

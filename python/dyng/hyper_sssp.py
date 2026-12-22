@@ -73,7 +73,7 @@ INFINITE_DISTANCE: int = int(np.iinfo(np.int64).max) // 4
 """The distance of a dead or unreachable hyperedge or vertex, max(int64) // 4 = 2**61 - 1 (C++
 ``infinite_distance<std::int64_t>()``, MOSP_ESCHER's INF)."""
 
-EngineName = Literal["automatic", "fused", "operators"]
+EngineName = Literal["automatic", "fused", "operators", "lean"]
 
 
 class BudgetAction(enum.StrEnum):
@@ -117,7 +117,8 @@ class Options:
             left unusable).
         cuda_engine: ``"automatic"`` and ``"fused"`` run MOSP_ESCHER's kernels as they are;
             ``"operators"`` runs the shared sssp engine (the same results). Ignored by the
-            sequential backend.
+            sequential backend. ``"lean"`` is reserved for an engine that stores no derived rows,
+            which hyper_sssp does not have yet: :class:`~dyng.NotSupportedError` on cuda.
         validate_inputs: Check the weights against [1, 2^28] (:func:`compute`: every live
             hyperedge; :func:`update`: the batch's insertions, before the commit).
     """
@@ -422,7 +423,7 @@ def compute(
         NotSupportedError: an unweighted hypergraph; storage other than ``"slack_csr"`` or
             ``line_graph="none"``; OpenMP resources (hyper_sssp runs on ``"sequential"`` and
             ``"cuda"`` in 0.4: use ``dyng.Resources("sequential")``); a backend that is not
-            available.
+            available; ``cuda_engine="lean"`` on cuda (there is no such engine yet).
         OutOfMemoryError: host or device memory cannot be allocated (also a ``MemoryError``).
     """
     _check_hypergraph(hypergraph)

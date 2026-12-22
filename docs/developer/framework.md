@@ -106,11 +106,13 @@ at most one overload per hook name: `compute_fused` is the static twin of `enact
 | `count(ctx, new, f, sign::plus, o)` | `<algo>.count_plus` | Step 2 (AG): the addition | G_{t+1} |
 | `finalize(ctx, stats)` | `<algo>.finalize` | finish: combine, apply deltas, unpack, fill the stats | – |
 | `enact_fused(ctx, new, applied, stats)` | `<algo>.enact_fused` | Tier B: replaces `identify_affected` … `finalize` | G_{t+1} |
+| `enact_lean(ctx, new, applied, stats)` | `<algo>.enact_lean` | the lean engine: replaces `identify_affected` … `finalize` | G_{t+1} |
 
 compute() runs the static enactor: `reset(ctx)` (`<algo>.reset`) → `seed_static(ctx, new, f)`
 (`<algo>.seed`) → `loop` until converged (FP, `<algo>.loop`) or `count(ctx, new, f, sign::plus,
 o)` (AG, `<algo>.count`) → `finalize` (`<algo>.finalize`). In Tier B it runs
-`compute_fused(ctx, new, stats)` (`<algo>.enact_fused`) instead.
+`compute_fused(ctx, new, stats)` (`<algo>.enact_fused`) instead, and with the lean engine
+`compute_lean(ctx, new, stats)` (`<algo>.enact_lean`).
 
 **Policy hooks** (no stage):
 
@@ -120,7 +122,9 @@ o)` (AG, `<algo>.count`) → `finalize` (`<algo>.finalize`). In Tier B it runs
 - `convergence_policy(ctx) -> convergence`. Default: no cap.
 - `select_engine(ctx) -> engine`. Default: `engine::automatic`, which resolves to `fused` when
   the problem has a fused engine and `fused_available(ctx)` says it can run in this call, and to
-  `operators` otherwise.
+  `operators` otherwise, never to `lean`. A problem with a lean hook must provide `select_engine`
+  (a compile-time check), because nothing else can choose that engine. A value outside the
+  enumeration is an `invalid_argument_error`.
 - `fused_available(ctx) -> bool`. Whether the fused engine can run in this call, for example
   `ctx.on_cuda()` (and cooperative launch). Default: not provided, read as true. A problem with
   both a Tier A engine and a fused one must provide `fused_available` or `select_engine`
@@ -155,14 +159,15 @@ they are the "argument validation, version check, result bookkeeping" of `<algo>
 
 The enactor sets the fields of `update_stats` that it decides:
 
-- `engine_used`: `fused` when `enact_fused` ran, `operators` otherwise. `finalize` may refine it;
-  sssp's OpenMP engine is the ported paper engine and reports `fused`.
+- `engine_used`: `fused` when `enact_fused` ran, `lean` when `enact_lean` ran, `operators`
+  otherwise. `finalize` may refine it; sssp's OpenMP engine is the ported paper engine and reports
+  `fused`.
 - `converged`: false only under `on_limit::report`.
 - `fallback_used`: true after `on_limit::fallback_recompute`, or after the problem's own budget
   (`over_budget`) was spent.
 
 The adapter copies the commit's `apply_summary` into `stats.batch` when the stats type has that
-field. The problem fills everything else in `finalize` or `enact_fused`: `affected`,
+field. The problem fills everything else in `finalize`, `enact_fused` or `enact_lean`: `affected`,
 `iterations`, `frontier_visits` and its own counters.
 
 ## Tier A and Tier B
@@ -175,6 +180,17 @@ field. The problem fills everything else in `finalize` or `enact_fused`: `affect
   AG subtraction, the commit, the stats, the profiler stages, the device error check and the
   tests. Tier B is fully legitimate. A fused paper kernel is not pushed into an abstraction that
   costs 20 %.
+- **The lean engine.** `enact_lean(ctx, new, applied, stats)` and `compute_lean(ctx, new, stats)`
+  have the shape of the Tier B hooks and the same split of the work with the framework. A lean
+  engine stores no derived rows: it trades time for memory, so `engine::automatic` never picks it
+  and a caller asks for it by name (`engine::lean`), which the problem returns from
+  `select_engine`. It gives the results of the other engines. An aggregate-delta problem still gets
+  its `count(-)` on G_t and reads `ctx.chosen_engine() == engine::lean` there. There is no
+  `lean_available`: `begin_update` throws for an input that the lean engine cannot take, before
+  anything changes. No algorithm has a lean engine yet, so each of them refuses `engine::lean` on
+  cuda itself, with a message that names the algorithm (`detail::throw_no_lean_engine()`,
+  `cpp/src/core/engine_checks.hpp`); the framework's own refusal is behind it. The fake problems of
+  the framework's tests have one (`cpp/tests/framework/fake_problems.hpp`).
 
 The enactor chooses the engine once, in `before_commit`, before the batch is applied:
 `select_engine`, with `engine::automatic` resolved through `fused_available`. If the choice is an

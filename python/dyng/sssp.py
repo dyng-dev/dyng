@@ -43,7 +43,7 @@ __all__ = ["Options", "Stats", "Result", "compute", "update", "INFINITE_DISTANCE
 INFINITE_DISTANCE: int = int(np.iinfo(np.int64).max) // 4
 """The "unreachable" distance, max(int64) // 4 = 2**61 - 1 (MOSP's DISTANCE_INF)."""
 
-EngineName = Literal["automatic", "fused", "operators"]
+EngineName = Literal["automatic", "fused", "operators", "lean"]
 
 
 @dataclass
@@ -55,7 +55,8 @@ class Options:
             never the result.
         objective: Which weight column is the edge length; fixed at :func:`compute`.
         cuda_engine: The CUDA engine (``"automatic"``, ``"fused"``, ``"operators"``); ignored
-            by the host backends.
+            by the host backends. ``"lean"`` is reserved for an engine that stores no derived
+            rows, which sssp does not have yet: :class:`~dyng.NotSupportedError` on cuda.
         validate_inputs: O(n) checks on trees imported with :meth:`Result.from_arrays`.
     """
 

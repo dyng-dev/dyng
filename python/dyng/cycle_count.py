@@ -57,7 +57,9 @@ class Options:
             graphs. On cuda the effective bound must be at most 64.
         method: ``"johnson"``.
         mode: ``"simple"``.
-        cuda_engine: ``"automatic"``, ``"fused"`` or ``"operators"`` (cuda only).
+        cuda_engine: ``"automatic"`` or ``"fused"``; ignored by the host backends. On cuda
+            ``"operators"`` and ``"lean"`` raise :class:`~dyng.NotSupportedError` (cycle_count
+            has no operators engine, and no lean engine, one that stores no derived rows, yet).
         scheduler: ``"work_queue"`` or ``"naive"`` (cuda only).
         work_items: ``"automatic"``, ``"roots"``, ``"edges"`` or ``"two_hop"`` (cuda only).
     """
@@ -65,7 +67,7 @@ class Options:
     max_length: int = -1
     method: Literal["johnson"] = "johnson"
     mode: Literal["simple"] = "simple"
-    cuda_engine: Literal["automatic", "fused", "operators"] = "automatic"
+    cuda_engine: Literal["automatic", "fused", "operators", "lean"] = "automatic"
     scheduler: Literal["work_queue", "naive"] = "work_queue"
     work_items: Literal["automatic", "roots", "edges", "two_hop"] = "automatic"
 

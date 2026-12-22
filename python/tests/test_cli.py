@@ -858,10 +858,10 @@ def test_mosp_help_describes_the_preferences(capsys: pytest.CaptureFixture[str])
 def test_sssp_cuda_engine_flag_takes_every_engine(
     capsys: pytest.CaptureFixture[str], data: Path, tmp_path: Path
 ) -> None:
-    """--cuda-engine names the three engines (dyng.sssp.Options.cuda_engine; ignored on the
-    host backends, so the bytes are the same)."""
+    """--cuda-engine names every engine (dyng.sssp.Options.cuda_engine; ignored on the host
+    backends, so the bytes are the same)."""
     inp = data / "mosp_sssp" / "c2i_1" / "input"
-    for engine in ("automatic", "fused", "operators"):
+    for engine in ("automatic", "fused", "operators", "lean"):
         status, text, err = run(
             capsys, "sssp", "update", "--graph", inp / "graphCsr", "--changes", inp,
             "--cuda-engine", engine, "--out", tmp_path / engine,
