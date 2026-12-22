@@ -64,8 +64,11 @@
  *                                                    // counters the backends agree on (default:
  *                                                    // deterministic() and affected)
  *
- * C8 runs with engine::automatic and, where a backend has a second engine, with
- * engine::operators (on a device without cooperative launch engine::automatic runs that engine).
+ * C4 compares engine::fused with engine::operators and with engine::lean, and C8 runs with
+ * engine::automatic and, where a backend has them, with engine::operators (on a device without
+ * cooperative launch engine::automatic runs that engine) and engine::lean: compute() passes the
+ * engine it is given to the algorithm's options. An algorithm or a backend without one of them
+ * throws not_supported_error (or ignores the choice), and the kit leaves that engine out.
  *
  * The kit reads everything else (the backends, the maturity) from the registry
  * (dyng::algorithms(), generated from the manifest), and C0 checks that the traits agree with it.
