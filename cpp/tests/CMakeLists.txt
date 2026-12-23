@@ -1884,6 +1884,9 @@ if(DYNG_MUTATION_TESTS)
           kept_sees_inserted
           kept_sees_deleted
           every_view_exists
+          old_sees_inserted
+          new_sees_deleted
+          passes_swapped
           offset_32
           length_plus_one
           no_change_is_marked

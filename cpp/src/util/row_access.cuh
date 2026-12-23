@@ -154,8 +154,19 @@ enum class row_view : std::uint8_t {
  * @tparam view The graph the reader wants to see.
  */
 template <row_pass pass, row_view view>
-#ifdef DYNG_MUTATION_ROW_ACCESS_EVERY_VIEW_EXISTS
+#if defined(DYNG_MUTATION_ROW_ACCESS_EVERY_VIEW_EXISTS)
 inline constexpr bool row_view_exists_v = true;
+#elif defined(DYNG_MUTATION_ROW_ACCESS_OLD_SEES_INSERTED)
+// G_t from the rows of G_{t+1}, inserted entries included
+inline constexpr bool row_view_exists_v =
+    pass == row_pass::insertion || view != row_view::new_graph;
+#elif defined(DYNG_MUTATION_ROW_ACCESS_NEW_SEES_DELETED)
+// G_{t+1} from the rows of G_t, deleted entries included
+inline constexpr bool row_view_exists_v = pass == row_pass::deletion || view != row_view::old_graph;
+#elif defined(DYNG_MUTATION_ROW_ACCESS_PASSES_SWAPPED)
+// each pass is taken for the other one
+inline constexpr bool row_view_exists_v =
+    view != (pass == row_pass::deletion ? row_view::old_graph : row_view::new_graph);
 #else
 inline constexpr bool row_view_exists_v =
     view != (pass == row_pass::deletion ? row_view::new_graph : row_view::old_graph);
@@ -171,6 +182,7 @@ inline constexpr bool row_view_exists_v =
  */
 template <row_pass pass, row_view view>
 [[nodiscard]] DYNG_ROW_FN constexpr bool row_mark_visible(bool marked) {
+#ifndef DYNG_MUTATION_ROW_ACCESS_PASSES_SWAPPED  // it would stop here, and a mutant has to run
   static_assert(
       pass != row_pass::deletion || row_view_exists_v<pass, view>,
       "row_access: a deletion pass cannot show row_view::new_graph: its rows hold G_t and "
@@ -179,6 +191,7 @@ template <row_pass pass, row_view view>
       pass != row_pass::insertion || row_view_exists_v<pass, view>,
       "row_access: an insertion pass cannot show row_view::old_graph: its rows hold G_{t+1} "
       "and lack the deleted edges; row_view::kept_graph is G_{t+1} without the insertions");
+#endif
 #ifdef DYNG_MUTATION_ROW_ACCESS_KEPT_SEES_INSERTED
   if (pass == row_pass::insertion) {
     return true;

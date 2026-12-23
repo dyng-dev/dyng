@@ -148,7 +148,7 @@ avoid.
   case of `cpp/tests/algorithms/lean_engine_test.cpp`; C4 and C8 of the conformance kit then run on it
   without a change to the kit.
 - The accessor is tested without a GPU, because its header also compiles for the host: against a
-  host model on every rows type, with eight planted errors that the tests must find (CTests
+  host model on every rows type, with eleven planted errors that the tests must find (CTests
   `row_access.mutation.*`), and with a storage of the tests' own (gaps between the rows, the mark
   in the entry) that shows that the searches do not depend on the layout. Set batches with edges
   that they delete and insert again are applied to a graph, and what each view shows is compared
