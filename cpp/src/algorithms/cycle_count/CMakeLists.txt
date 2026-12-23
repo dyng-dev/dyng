@@ -13,4 +13,5 @@ dyng_add_algorithm(
   CUDA_SOURCES
   static_cuda.cu
   cuda.cu
+  lean_engine.cu
 )

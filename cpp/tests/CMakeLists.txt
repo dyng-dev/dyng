@@ -1969,11 +1969,13 @@ if(DYNG_ENABLE_CUDA)
 
   # cycle_count on the cuda backend (M2b): the shared cycle_count suites compiled with
   # DYNG_TEST_CUDA=1 (their cases run on cuda; the fixtures against the original's CUDA backend)
-  # plus the CUDA-only cases (bounds, schedulers, cross-backend chains, the resident graph).
+  # plus the CUDA-only cases (bounds, schedulers, cross-backend chains, the resident graph; the
+  # lean engine).
   if(TARGET dyng_cycle_count)
   dyng_add_test(
     NAME dyng_cycle_count_cuda_tests
     SOURCES ${DYNG_CYCLE_COUNT_TEST_SOURCES} algorithms/cycle_count/cycle_count_cuda_test.cpp
+            algorithms/cycle_count/cycle_count_lean_test.cpp
     LABELS gpu cycle_count
     LIBRARIES dyng::testing
     TEST_PREFIX "cuda."

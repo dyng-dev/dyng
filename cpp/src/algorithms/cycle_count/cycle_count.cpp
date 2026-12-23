@@ -19,7 +19,8 @@
  * the original does. The CUDA backend (Tier B, enact_fused) runs the device phases of
  * update_static_histogram_cuda() (cuda.cu) on the resident device graph, whose commit merges the
  * batch on the device under set semantics. compute() is framework::static_enactor: reset -> count
- * -> finalize on the host backends, compute_fused (static_cuda.cu) on cuda.
+ * -> finalize on the host backends, compute_fused (static_cuda.cu) on cuda. With engine::lean the
+ * phases on cuda are those of lean_engine.cu (count on the old view, enact_lean).
  *
  * Under batch_semantics::as_sets the framework normalizes the batch once (run_update; ADR 0020)
  * and the normalize hook takes those lists instead of computing its own.
@@ -130,12 +131,9 @@ void expect_supported_backend(const resources& res, const char* what) {
   }
 }
 
-/// The CUDA engine of the options (PLAN Section 4.5.4): automatic and fused run the fused kernels;
-/// there is no operators and no lean engine yet.
+/// The CUDA engine of the options (PLAN Section 4.5.4): automatic and fused run the fused kernels,
+/// lean the lean engine; there is no operators engine yet.
 void expect_cuda_engine(const cycle_count::options& opt, const char* what) {
-  if (opt.cuda_engine == engine::lean) {
-    throw_no_lean_engine(what, "cycle_count", "engine::automatic or engine::fused");
-  }
   if (opt.cuda_engine == engine::operators) {
     throw not_supported_error(concat_message(
         "dyng: ", what,
@@ -145,10 +143,19 @@ void expect_cuda_engine(const cycle_count::options& opt, const char* what) {
 }
 
 /// The bound of the CUDA counters (kMaxDeviceCycleLength): the effective bound max(min(k, n), 2)
-/// must be at most 64.
+/// must be at most 64, and with the lean engine at most cycle_count_lean_max_length. The lean
+/// engine's limit is asked first: whoever chose it learns which engine takes the bound.
 std::int64_t expect_device_length(const cycle_count::options& opt, std::int64_t vertices,
                                   const char* what) {
   const std::int64_t length = cycle_count_effective_length(opt.max_length, vertices);
+  if (opt.cuda_engine == engine::lean && length > cycle_count_lean_max_length) {
+    throw not_supported_error(concat_message(
+        "dyng: ", what, ": cycle_count's lean engine counts cycles of up to ",
+        cycle_count_lean_max_length, " vertices; options.max_length = ", opt.max_length,
+        " on a graph of ", vertices, " vertices needs ", length,
+        ": use max_length <= ", cycle_count_lean_max_length, ", or engine::fused (up to ",
+        cycle_count_max_device_length, " vertices)"));
+  }
   DYNG_EXPECTS(length <= cycle_count_max_device_length, what,
                ": the cuda backend counts cycles of up to ", cycle_count_max_device_length,
                " vertices (the paths of its searches live in thread-local arrays); options."
@@ -199,6 +206,16 @@ cycle_device_graph<edge_t> device_engine_graph(const device_graph<vertex_t, edge
   out.offsets = d.out_row_ptr.data();
   out.neighbors = d.out_col_ind.data();
   return out;
+}
+
+/// The change id per entry of a resident G_{t+1} if the commit merged the framework's normalized
+/// batch on the device; nullptr after a host commit, whose upload carries no ids.
+template <typename vertex_t, typename edge_t, typename weight_t>
+const std::int32_t* merged_insertion_ids(const device_graph<vertex_t, edge_t, weight_t>& d,
+                                         const normalized_batch<vertex_t>* normalized) {
+  const bool merged = d.insertion_ids.size() >= static_cast<std::size_t>(d.num_edges) &&
+                      !d.insertion_ids.empty() && normalized != nullptr;
+  return merged ? d.insertion_ids.data() : nullptr;
 }
 
 /// The graph requirements of PLAN Section 5.1: the pruning of the searches relies on sorted rows of
@@ -432,9 +449,13 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::count(framework::context& 
   const container_type& graph = g.get();
   bound_before_ = histogram_bound(state_->opt, graph);
   if (ctx.chosen_engine() == engine::fused) {
-    // The engine the enactor chose before the commit (select_engine: fused on cuda): the fused
+    // The engine the enactor chose before the commit (select_engine, on cuda): the fused
     // engine's own subtraction, the delete phase on the resident G_t.
     count_minus_cuda(ctx, graph);
+    return;
+  }
+  if (ctx.chosen_engine() == engine::lean) {
+    count_minus_lean(ctx, graph);
     return;
   }
   ws.reserve(threads_, static_cast<std::size_t>(graph.num_vertices()));
@@ -514,6 +535,7 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::end_update(framework::cont
                                                                  new_graph g,
                                                                  const stats_type& /*stats*/) {
   framework::stamp_result(state_->version, state_->graph_state, g.get());
+  lean_ws_.reset();
   cuda_ws_.reset();
   ws_.reset();  // return the workspaces to the pool
 }
@@ -553,21 +575,27 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::reset(framework::context& 
 template <typename vertex_t, typename edge_t, typename weight_t>
 engine cycle_count_problem<vertex_t, edge_t, weight_t>::select_engine(
     framework::context& ctx) const noexcept {
-  return ctx.on_cuda() ? engine::fused : engine::operators;
+  if (!ctx.on_cuda()) {
+    return engine::operators;
+  }
+  return state_->opt.cuda_engine == engine::lean ? engine::lean : engine::fused;
 }
 
 template <typename vertex_t, typename edge_t, typename weight_t>
 framework::budget cycle_count_problem<vertex_t, edge_t, weight_t>::algorithm_budget(
     framework::context& ctx) const noexcept {
+  if (ctx.chosen_engine() == engine::lean) {
+    return framework::budget::steady_state(cycle_count_lean_host_syncs(lean_.length) +
+                                           state_->lean_counters.extra_syncs);
+  }
   return framework::budget::steady_state(ctx.on_cuda() ? 4 : 0);
 }
 
-/// CUDA, count(-): the change lists on the device (the framework's copy, shared with the device
-/// apply, or the workspace's own) and the delete phase on the resident G_t
-/// (count_update_cycles_device up to its "Delete phase on G_t").
+/// CUDA, count(-) of both engines: the device scratch, and the change lists on the device (the
+/// framework's copy, shared with the device apply, or the workspace's own).
 template <typename vertex_t, typename edge_t, typename weight_t>
-void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_cuda(
-    [[maybe_unused]] framework::context& ctx, [[maybe_unused]] const container_type& g) {
+void cycle_count_problem<vertex_t, edge_t, weight_t>::lease_device_changes(
+    [[maybe_unused]] framework::context& ctx) {
 #if DYNG_HAS_CUDA
   const resources& res = ctx.res();
   workspace_type& ws = ws_->get();
@@ -587,7 +615,21 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_cuda(
             ? upload_normalized_batch(res, *normalized_)
             : cycle_count_cuda_upload_changes(res, ws.change.deletions, ws.change.insertions, cws);
   }
-  cycle_count_cuda_begin_update(res, cws);
+  cycle_count_cuda_begin_update(res, cws);  // also returns the work items of a static count
+#else
+  throw not_supported_error("dyng: cycle_count::update: the cuda backend is not built");
+#endif
+}
+
+/// CUDA, count(-): the delete phase on the resident G_t (count_update_cycles_device up to its
+/// "Delete phase on G_t").
+template <typename vertex_t, typename edge_t, typename weight_t>
+void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_cuda(
+    [[maybe_unused]] framework::context& ctx, [[maybe_unused]] const container_type& g) {
+  lease_device_changes(ctx);
+#if DYNG_HAS_CUDA
+  const resources& res = ctx.res();
+  cuda_workspace_type& cws = cuda_ws_->get();
   const auto& d = graph_access::device_out(res, g);
   // Under set semantics the deletion marks of G_t are the framework's (computed once, shared
   // with the device apply); otherwise the phase marks them in the workspace.
@@ -599,9 +641,56 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_cuda(
   }
   cycle_count_cuda_phase(res, device_engine_graph(d), owner, device_changes_,
                          static_cast<std::uint32_t>(deletions_), device_length_, 0, cws);
-#else
-  throw not_supported_error("dyng: cycle_count::update: the cuda backend is not built");
 #endif
+}
+
+/// CUDA, count(-) of the lean engine: the plan and the deletion pass on the resident G_t, with the
+/// lists and the marks that the fused engine takes.
+template <typename vertex_t, typename edge_t, typename weight_t>
+void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_lean(
+    [[maybe_unused]] framework::context& ctx, [[maybe_unused]] const container_type& g) {
+  lease_device_changes(ctx);
+#if DYNG_HAS_CUDA
+  const resources& res = ctx.res();
+  lean_ws_.emplace(ctx.workspaces().acquire<lean_workspace_type>(res));
+  lean_workspace_type& lws = lean_ws_->get();
+  lean_ = {};
+  lean_.changes = device_changes_;
+  lean_.deletions = static_cast<std::uint32_t>(deletions_);
+  lean_.insertions = static_cast<std::uint32_t>(insertions_);
+  lean_.length = static_cast<int>(device_length_);
+  lean_.knobs = state_->lean_knobs;
+  const auto& d = graph_access::device_out(res, g);
+  const cycle_device_graph<edge_t> rows = device_engine_graph(d);
+  cycle_count_lean_begin(res, rows, lean_, lws);
+  const std::int32_t* marks = nullptr;
+  if constexpr (sizeof(vertex_t) == 4) {
+    if (normalized_ != nullptr) {
+      cycle_count_hook(res, "cycle_count.lean_marks",
+                       [&] { marks = mark_normalized_deletions(res, d, *normalized_); });
+    }
+  }
+  cycle_count_lean_minus(res, rows, marks, lean_, lws);
+#endif
+}
+
+/// CUDA: lengths past the bound after the batch hold no cycle (a simple cycle has at most n
+/// vertices); the device bound may be larger when the batch names vertices it does not add.
+template <typename vertex_t, typename edge_t, typename weight_t>
+void cycle_count_problem<vertex_t, edge_t, weight_t>::clip_to_bound_after() {
+  workspace_type& ws = ws_->get();
+  const auto size = static_cast<std::size_t>(bound_after_) + 1;
+  for (std::vector<std::uint64_t>* h : {&ws.removed, &ws.added}) {
+    for (std::size_t len = size; len < h->size(); ++len) {
+      if ((*h)[len] != 0) {
+        DYNG_FAIL("cycle_count::update (cuda): a cycle of length ", len,
+                  " on a graph whose histogram ends at ", bound_after_);
+      }
+    }
+    if (h->size() > size) {
+      h->resize(size);
+    }
+  }
 }
 
 /// CUDA, Tier B: the insert phase on G_{t+1} (the graph's resident copy: merged on the device by
@@ -615,33 +704,39 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::enact_fused(
   const resources& res = ctx.res();
   workspace_type& ws = ws_->get();
   cuda_workspace_type& cws = cuda_ws_->get();
-  const std::int64_t bound_after = bound_after_;
   const device_graph<vertex_t, edge_t, weight_t>* d = nullptr;
   cycle_count_hook(res, "cycle_count.identify_affected",
                    [&] { d = &graph_access::device_out(res, g.get()); });
   cycle_count_hook(res, "cycle_count.count_plus", [&] {
-    const bool merged = d->insertion_ids.size() >= static_cast<std::size_t>(d->num_edges) &&
-                        !d->insertion_ids.empty() && normalized_ != nullptr;
     const std::uint32_t* insertions = device_changes_ + 2 * deletions_;
-    cycle_count_cuda_phase(res, device_engine_graph(*d), merged ? d->insertion_ids.data() : nullptr,
+    cycle_count_cuda_phase(res, device_engine_graph(*d), merged_insertion_ids(*d, normalized_),
                            insertions, static_cast<std::uint32_t>(insertions_), device_length_, 1,
                            cws);
     cycle_count_cuda_end_update(res, device_length_, cws, ws.removed, ws.added);
-    // Lengths past the bound after the batch hold no cycle (a simple cycle has at most n
-    // vertices); the device bound may be larger when the batch names vertices it does not add.
-    const auto size = static_cast<std::size_t>(bound_after) + 1;
-    for (std::vector<std::uint64_t>* h : {&ws.removed, &ws.added}) {
-      for (std::size_t len = size; len < h->size(); ++len) {
-        if ((*h)[len] != 0) {
-          DYNG_FAIL("cycle_count::update (cuda): a cycle of length ", len,
-                    " on a graph whose histogram ends at ", bound_after);
-        }
-      }
-      if (h->size() > size) {
-        h->resize(size);
-      }
-    }
+    clip_to_bound_after();
   });
+  cycle_count_hook(res, "cycle_count.finalize", [&] { finalize(ctx, stats); });
+#else
+  throw not_supported_error("dyng: cycle_count::update: the cuda backend is not built");
+#endif
+}
+
+/// CUDA, the lean engine: the insertion pass on G_{t+1}, whose marks are the graph's insertion ids
+/// after a merge on the device and the engine's own after a host commit; then as enact_fused.
+template <typename vertex_t, typename edge_t, typename weight_t>
+void cycle_count_problem<vertex_t, edge_t, weight_t>::enact_lean(
+    [[maybe_unused]] framework::context& ctx, [[maybe_unused]] new_graph g,
+    const applied& /*applied*/, [[maybe_unused]] stats_type& stats) {
+#if DYNG_HAS_CUDA
+  const resources& res = ctx.res();
+  workspace_type& ws = ws_->get();
+  lean_workspace_type& lws = lean_ws_->get();
+  const auto& d = graph_access::device_out(res, g.get());
+  cycle_count_lean_plus(res, device_engine_graph(d), merged_insertion_ids(d, normalized_), lean_,
+                        lws);
+  cycle_count_lean_end(res, lean_, lws, ws.removed, ws.added);
+  state_->lean_counters = lean_.counters;
+  clip_to_bound_after();
   cycle_count_hook(res, "cycle_count.finalize", [&] { finalize(ctx, stats); });
 #else
   throw not_supported_error("dyng: cycle_count::update: the cuda backend is not built");
@@ -659,6 +754,12 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::compute_fused(
 #else
   throw not_supported_error("dyng: cycle_count::compute: the cuda backend is not built");
 #endif
+}
+
+template <typename vertex_t, typename edge_t, typename weight_t>
+void cycle_count_problem<vertex_t, edge_t, weight_t>::compute_lean(framework::context& ctx,
+                                                                   new_graph g, stats_type& stats) {
+  compute_fused(ctx, g, stats);
 }
 
 template <typename vertex_t, typename edge_t, typename weight_t>

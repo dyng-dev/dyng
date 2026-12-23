@@ -5,7 +5,8 @@
  * @brief Parity of cycle_count with CycleEnumeration-GPU@0a976ad on the committed fixtures: the
  *        histograms of its sequential Johnson and OpenMP counter and of
  *        update_static_histogram[_openmp], bit for bit, on both host backends; and of its CUDA
- *        backend (every scheduler and kind of work item, update_static_histogram_cuda) on cuda.
+ *        backend (every scheduler and kind of work item, update_static_histogram_cuda) on cuda,
+ *        there also with the lean engine up to its longest length.
  *
  * The expectations come from the pinned original (parity/fixtures/cycle_enum/
  * make_cycle_enum_fixtures.sh, the exporter's `counts`, `count-file` and `update-file` commands):
@@ -15,6 +16,7 @@
  *     generator fixture graphs (read with io::read_edge_list, batches from
  *     generators::legacy::cycle_enum_batch).
  */
+#include "algorithms/cycle_count/lean_engine.hpp"
 #include "graph/graph_impl.hpp"
 #include "support/cycle_count_support.hpp"
 #include "support/cycle_enum_text.hpp"
@@ -59,6 +61,13 @@ cycle_count::options scheduled(int k, cycle_count::cuda_scheduler scheduler,
   cycle_count::options opt = bound(k);
   opt.scheduler = scheduler;
   opt.work_items = items;
+  return opt;
+}
+
+/// Options with a bound and the lean engine.
+cycle_count::options lean(int k) {
+  cycle_count::options opt = bound(k);
+  opt.cuda_engine = dyng::engine::lean;
   return opt;
 }
 
@@ -171,6 +180,14 @@ TEST_P(CycleCountFixtures, RandomCasesEqualTheOriginal) {
       EXPECT_EQ(cc_text(cc_counts(r)), expected.at(key + (k > 0 ? "update" : "after")));
       EXPECT_EQ(cc_text(cc_counts(cycle_count::compute(res_, g, bound(k)))),
                 expected.at(key + "after"));
+      if (GetParam() == backend::cuda && k > 0 && k <= dyng::detail::cycle_count_lean_max_length) {
+        graph_u32 g32 = dyng::test::cc_graph<graph_u32>(res_, c.n, edges);
+        cycle_count::result r32 = cycle_count::compute(res_, g32, lean(k));
+        EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "before"));
+        const cycle_count::stats st = cycle_count::update(res_, g32, batch.view(), r32);
+        EXPECT_EQ(st.engine_used, dyng::engine::lean);
+        EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "update"));
+      }
     }
   }
 }
@@ -219,6 +236,7 @@ TEST_P(CycleCountFixtures, FixtureGraphsEqualTheOriginal) {
     if (fields >> window) {
       opt.locality_window = window;
     }
+    const graph_u32 prior = g.clone(res_);
     cycle_count::result r = cycle_count::compute(res_, g, bound(k));
     EXPECT_EQ(line("prior", cc_counts(r)), expected[1]);
     const auto batch =
@@ -229,6 +247,13 @@ TEST_P(CycleCountFixtures, FixtureGraphsEqualTheOriginal) {
               expected[0]);
     if (cuda) {
       EXPECT_EQ(line("cuda_update", cc_counts(r)), expected[2]);
+      if (k <= dyng::detail::cycle_count_lean_max_length) {
+        graph_u32 again = prior.clone(res_);
+        cycle_count::result r_lean = cycle_count::compute(res_, again, lean(k));
+        EXPECT_EQ(cycle_count::update(res_, again, batch.view(), r_lean).engine_used,
+                  dyng::engine::lean);
+        EXPECT_EQ(line("cuda_update", cc_counts(r_lean)), expected[2]);
+      }
       continue;
     }
     EXPECT_EQ(line("seq_update", cc_counts(r)), expected[2]);
