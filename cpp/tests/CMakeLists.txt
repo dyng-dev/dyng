@@ -1073,6 +1073,79 @@ function(dyng_mutant_cuda_architectures target)
   endif()
 endfunction()
 
+# The lean engine of cycle_count (ADR 0122): planted errors in its two device files (join.cuh and
+# lean_engine.cu, DYNG_MUTATION_CUDA_LEAN_<NAME>) must make cycle_count_lean_test.cpp fail. A mutant
+# is lean_engine.cu compiled again, for one architecture; every other object of the library and the
+# suite are built once and shared. CTests cycle_count.mutation.cuda.lean_<name>, labels
+# gpu;mutation;cycle_count, with the control copy lean_control, which must pass.
+if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
+  get_property(_dyng_modules GLOBAL PROPERTY DYNG_MODULE_TARGETS)
+  set(_dyng_lean_objects "$<FILTER:$<TARGET_OBJECTS:dyng_cycle_count>,EXCLUDE,lean_engine>")
+  foreach(_module IN LISTS _dyng_modules)
+    if(NOT _module STREQUAL "dyng_cycle_count")
+      list(APPEND _dyng_lean_objects $<TARGET_OBJECTS:${_module}>)
+    endif()
+  endforeach()
+  set(_lib dyng_cycle_count_lean_mutant_library)  # libdyng without the lean engine
+  set(_suite dyng_cycle_count_lean_mutant_suite)
+  add_library(${_lib} STATIC ${_dyng_lean_objects}
+                             "${PROJECT_SOURCE_DIR}/cpp/src/testing/cycle_oracle.cpp"
+  )
+  add_library(${_suite} OBJECT algorithms/cycle_count/cycle_count_lean_test.cpp)
+  target_link_libraries(${_lib} INTERFACE Threads::Threads ${DYNG_CUDART_TARGET})
+  target_link_libraries(${_suite} PRIVATE dyng_test_support GTest::gtest)
+  target_compile_definitions(${_suite} PRIVATE DYNG_TEST_CUDA=1)
+  if(DYNG_ENABLE_OPENMP)
+    target_link_libraries(${_lib} INTERFACE OpenMP::OpenMP_CXX)
+  endif()
+  # name|define|expected verdict
+  set(_dyng_lean_mutants
+      "control||pass"
+      "weak_ownership|DYNG_MUTATION_CUDA_LEAN_WEAK_OWNERSHIP|fail"
+      "last_edge_unowned|DYNG_MUTATION_CUDA_LEAN_LAST_EDGE_UNOWNED|fail"
+      "path_not_simple|DYNG_MUTATION_CUDA_LEAN_PATH_NOT_SIMPLE|fail"
+      "last_chunk_dropped|DYNG_MUTATION_CUDA_LEAN_LAST_CHUNK_DROPPED|fail"
+      "no_marks_after_host_commit|DYNG_MUTATION_CUDA_LEAN_NO_MARKS_AFTER_HOST_COMMIT|fail"
+  )
+  set(_dyng_lean_targets ${_lib} ${_suite})
+  foreach(_entry IN LISTS _dyng_lean_mutants)
+    string(REPLACE "|" ";" _mutant "${_entry}")
+    list(GET _mutant 0 _name)
+    list(GET _mutant 1 _define)
+    list(GET _mutant 2 _expect)
+    set(_exe dyng_cycle_count_lean_mutant_${_name})
+    add_executable(
+      ${_exe} "${PROJECT_SOURCE_DIR}/cpp/src/algorithms/cycle_count/lean_engine.cu"
+              $<TARGET_OBJECTS:${_suite}>
+    )
+    if(_define)
+      target_compile_definitions(${_exe} PRIVATE ${_define}=1)
+    endif()
+    dyng_mutant_cuda_architectures(${_exe})
+    target_link_libraries(${_exe} PRIVATE ${_lib} dyng_test_support GTest::gtest GTest::gtest_main)
+    list(APPEND _dyng_lean_targets ${_exe})
+    add_test(NAME cycle_count.mutation.cuda.lean_${_name}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=cuda.lean_${_name} -P
+                     "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+    )
+    set_tests_properties(
+      cycle_count.mutation.cuda.lean_${_name}
+      PROPERTIES LABELS "gpu;mutation;cycle_count" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
+    )
+  endforeach()
+  foreach(_target IN LISTS _dyng_lean_targets)
+    target_compile_features(${_target} PRIVATE cxx_std_17)
+    target_include_directories(
+      ${_target} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/include" "${DYNG_GENERATED_INCLUDE_DIR}"
+                         "${PROJECT_SOURCE_DIR}/cpp/src"
+    )
+    dyng_set_warnings(${_target})
+    dyng_enable_sanitizers(${_target})
+    dyng_set_cuda_options(${_target})
+  endforeach()
+endif()
+
 # CBST mutation tests (PLAN Section 8.4; M8a acceptance criterion 17): the 7 recorded mutations of
 # the ESCHER CBST store (MOSP_ESCHER@4b86159's #4 and #5 and the five rules of the store's
 # README) must make the store's suites fail. As for cycle_count, each mutant is a copy of libdyng
