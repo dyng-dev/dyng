@@ -1938,6 +1938,16 @@ if(DYNG_ENABLE_CUDA)
   )
   target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_parts_cuda_tests)
+  # A small algorithm on parts, a BFS over a split graph that exists only here, against dynamic_bfs
+  # on one device and a BFS of the test.
+  dyng_add_test(
+    NAME dyng_split_bfs_cuda_tests
+    SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
+    LABELS gpu parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_split_bfs_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_split_bfs_cuda_tests)
   # A kernel that reads the private memory of a part on another card must end in an illegal address.
   # The error is final for the process, so this is a program of its own; and it is not one of the
   # executables that dyng_add_test lists for memcheck, which would report the access. It runs alone:
