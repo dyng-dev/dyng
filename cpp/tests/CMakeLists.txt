@@ -1918,6 +1918,78 @@ if(DYNG_MUTATION_TESTS)
   endforeach()
 endif()
 
+# The parts of a run on several GPUs (framework/parts.hpp) and how their kernels reach each other's
+# memory (framework/part_access.cuh): on the host, and on cards with p = 1, 2, 4 and 8 parts. The
+# tests with parts on two cards skip if one is visible, and fail then with
+# DYNG_TEST_REQUIRE_TWO_GPUS=1. part_access_probe.cu holds the pairs of kernels, through the unchecked
+# view and by hand, whose machine code is compared.
+dyng_add_test(
+  NAME dyng_parts_tests
+  SOURCES framework/parts_test.cpp
+  LABELS cpu parts
+)
+target_include_directories(dyng_parts_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+if(DYNG_ENABLE_CUDA)
+  dyng_add_test(
+    NAME dyng_parts_cuda_tests
+    SOURCES framework/parts_cuda_test.cu framework/part_access_probe.cu
+    LABELS gpu parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_cuda_tests)
+  # A kernel that reads the private memory of a part on another card must end in an illegal address.
+  # The error is final for the process, so this is a program of its own; and it is not one of the
+  # executables that dyng_add_test lists for memcheck, which would report the access.
+  add_executable(dyng_parts_private_memory framework/parts_private_memory.cu)
+  target_link_libraries(
+    dyng_parts_private_memory PRIVATE dyng::dyng dyng_test_support GTest::gtest
+  )
+  target_include_directories(dyng_parts_private_memory PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_warnings(dyng_parts_private_memory)
+  dyng_enable_sanitizers(dyng_parts_private_memory)
+  dyng_set_cuda_options(dyng_parts_private_memory)
+  add_test(NAME parts.private_memory_faults COMMAND dyng_parts_private_memory)
+  set_tests_properties(
+    parts.private_memory_faults PROPERTIES LABELS "gpu;parts" SKIP_RETURN_CODE 77 ENVIRONMENT
+                                           "${DYNG_TEST_ENVIRONMENT}"
+  )
+endif()
+# The planted errors of the accessor: the host test built with one DYNG_MUTATION_PARTS_<NAME> each
+# must fail, and the control built the same way without one must pass. They run the suites of the
+# accessor (PartAccess*), whose arrays lie inside larger ones, so a missing check shows a wrong value
+# and does not crash. CTests parts.mutation.<name>, labels cpu;mutation;parts.
+if(DYNG_MUTATION_TESTS)
+  foreach(_name IN ITEMS access_control access_declaration_ignored access_range_ignored
+                         access_poison_ignored
+  )
+    set(_exe dyng_parts_mutant_${_name}_tests)
+    add_executable(${_exe} framework/parts_test.cpp)
+    target_link_libraries(
+      ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+    )
+    target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    target_compile_features(${_exe} PRIVATE cxx_std_17)
+    set(_expect pass)
+    if(NOT _name STREQUAL "access_control")
+      set(_expect fail)
+      string(TOUPPER "${_name}" _define)
+      target_compile_definitions(${_exe} PRIVATE DYNG_MUTATION_PARTS_${_define}=1)
+    endif()
+    dyng_set_warnings(${_exe})
+    dyng_enable_sanitizers(${_exe})
+    add_test(NAME parts.mutation.${_name}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=parts.${_name} -DFILTER=PartAccess* -P
+                     "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+    )
+    set_tests_properties(
+      parts.mutation.${_name} PROPERTIES LABELS "cpu;mutation;parts" ENVIRONMENT
+                                         "${DYNG_TEST_ENVIRONMENT}"
+    )
+  endforeach()
+endif()
+
 # CUDA core (label gpu; each test skips when no device is visible). ci/gpu_local.sh runs them on
 # GPU 1 and under compute-sanitizer memcheck.
 if(DYNG_ENABLE_CUDA)
