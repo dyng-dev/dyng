@@ -182,6 +182,15 @@ TEST(PartAccess, TheUncheckedViewsAreThePlainAccess) {
   EXPECT_EQ(data, (std::vector<std::uint64_t>{9, 8, 0xA5A5A5A5A5A5A5A5ULL, 4}));
 }
 
+TEST(CycleCount, GoesOnAfterAResetOfTheClock) {
+  dyng::test::cycle_count waited(1'000'000);
+  EXPECT_EQ(waited.read(1'000'000), 0);
+  EXPECT_EQ(waited.read(1'000'040), 40);
+  EXPECT_EQ(waited.read(7), 40) << "the clock was set back";
+  EXPECT_EQ(waited.read(17), 50);
+  EXPECT_EQ(waited.read(2'000'017), 2'000'050);
+}
+
 TEST(PartAccess, FillValuesAreTheBytesOfAFill) {
   EXPECT_EQ(framework::part_fill_value<std::uint32_t>(), 0xA5A5A5A5U);
   EXPECT_EQ(framework::part_fill_value<std::uint64_t>(0), 0U);

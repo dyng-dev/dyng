@@ -1940,7 +1940,8 @@ if(DYNG_ENABLE_CUDA)
   dyng_set_cuda_options(dyng_parts_cuda_tests)
   # A kernel that reads the private memory of a part on another card must end in an illegal address.
   # The error is final for the process, so this is a program of its own; and it is not one of the
-  # executables that dyng_add_test lists for memcheck, which would report the access.
+  # executables that dyng_add_test lists for memcheck, which would report the access. It runs alone:
+  # the error also sets clock64() back to 0 in the kernels of all other processes on that card.
   add_executable(dyng_parts_private_memory framework/parts_private_memory.cu)
   target_link_libraries(
     dyng_parts_private_memory PRIVATE dyng::dyng dyng_test_support GTest::gtest
@@ -1951,8 +1952,9 @@ if(DYNG_ENABLE_CUDA)
   dyng_set_cuda_options(dyng_parts_private_memory)
   add_test(NAME parts.private_memory_faults COMMAND dyng_parts_private_memory)
   set_tests_properties(
-    parts.private_memory_faults PROPERTIES LABELS "gpu;parts" SKIP_RETURN_CODE 77 ENVIRONMENT
-                                           "${DYNG_TEST_ENVIRONMENT}"
+    parts.private_memory_faults
+    PROPERTIES LABELS "gpu;parts" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT
+               "${DYNG_TEST_ENVIRONMENT}"
   )
 endif()
 # The planted errors of the accessor: the host test built with one DYNG_MUTATION_PARTS_<NAME> each

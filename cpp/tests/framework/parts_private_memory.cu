@@ -7,7 +7,10 @@
  *        the private one, which must end in cudaErrorIllegalAddress.
  *
  * A program of its own (CTest `parts.private_memory_faults`), because the error is final: no CUDA
- * call of the process works after it. It does not run under memcheck, which reports the access.
+ * call of the process works after it. It does not run under memcheck, which reports the access, and
+ * not beside other tests: the error sets clock64() back to 0 in every kernel on the reader's card,
+ * also in those of other processes (measured; they are not disturbed otherwise). Kernels that wait
+ * by the clock must bear it (cycle_count in parts_support.hpp).
  * Exit code 77 means skipped: fewer than two cards.
  */
 #include "framework/parts_support.hpp"

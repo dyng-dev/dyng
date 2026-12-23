@@ -118,8 +118,8 @@ struct count_work {
 /// Keeps a stream busy, then copies.
 __global__ void slow_copy_kernel(const std::uint32_t* from, std::uint32_t* to, std::uint32_t n,
                                  long long cycles) {
-  const long long start = clock64();
-  while (clock64() - start < cycles) {
+  dyng::test::cycle_count waited(clock64());
+  while (waited.read(clock64()) < cycles) {
   }
   __syncthreads();
   for (std::uint32_t i = threadIdx.x; i < n; i += blockDim.x) {
@@ -160,9 +160,9 @@ __global__ void meet_kernel(meet_params p) {
         }
       }
       __threadfence_system();
-      const long long start = clock64();
+      dyng::test::cycle_count waited(clock64());
       bool all = false;
-      while (!all && clock64() - start < p.limit) {
+      while (!all && waited.read(clock64()) < p.limit) {
         all = true;
         for (int j = 0; j < p.parts; ++j) {
           all = all && (j == p.me || *static_cast<volatile std::uint32_t*>(p.told + j) >= round);
