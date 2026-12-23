@@ -392,8 +392,9 @@ namespace dyng::sssp {
  * @param[in] opt    Options.
  * @return The result, matching `g.version()`.
  * @throws invalid_argument_error if the source or the objective is out of range, a weight of the
- *         objective is below 1, the graph stores no in-edges, distances could exceed 62 bits, or
- *         `g` belongs to another backend than `res`.
+ *         objective is below 1, the graph stores no in-edges, distances could exceed 62 bits, `g`
+ *         belongs to another backend than `res`, or on cuda options::cuda_engine is not a value of
+ *         dyng::engine.
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
  *         of options::cuda_engine cannot run (engine::fused without cooperative launch,
  *         engine::lean).
@@ -451,8 +452,9 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         graph (or on an earlier state of a graph variable that was reassigned since), or `r` was
  *         left unusable by a failed update.
  * @throws invalid_argument_error if a batch id or weight is invalid, `g` or `r` belongs to
- *         another backend than `res`, or a batch array must be copied and the copy policy is
- *         copy_policy::error (nothing is changed); or, only for a tree imported without
+ *         another backend than `res`, a batch array must be copied and the copy policy is
+ *         copy_policy::error, or on cuda the result's options::cuda_engine is not a value of
+ *         dyng::engine (nothing is changed); or, only for a tree imported without
  *         validation, if the tree has a parent cycle or (cuda) a distance outside the packing bound
  *         (then the graph was updated and `r` is left unusable).
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine

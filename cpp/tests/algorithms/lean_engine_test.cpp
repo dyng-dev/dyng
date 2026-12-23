@@ -13,7 +13,9 @@
  *     same batch then works with engine::automatic and gives what a fresh compute() gives;
  *   - the host backends ignore the option: the results and the engine that ran are those of
  *     engine::automatic;
- *   - a value outside the enumeration stays an invalid_argument_error.
+ *   - a value outside the enumeration is an invalid_argument_error wherever the algorithm reads the
+ *     value: on every backend for the algorithms that check their options, on cuda for the others,
+ *     except in compute() of label_propagation, which is the same on every engine.
  *
  * Compiled twice, as the suites of the algorithms (support/gtest_helpers.hpp: the host backends,
  * and with DYNG_TEST_CUDA=1 the cuda backend); each algorithm's part is compiled when the
@@ -135,6 +137,7 @@ struct sssp_case : small_graph_case {
   [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = false;  ///< the host backends ignore the option
+  static constexpr bool compute_checks = true;  ///< compute() on cuda
   using result = dyng::sssp::result<std::int32_t>;
   static result compute(const resources& res, const container& g, engine e) {
     dyng::sssp::options opt;
@@ -160,6 +163,7 @@ struct mosp_case : small_graph_case {
   [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = false;
+  static constexpr bool compute_checks = true;
   using result = dyng::mosp::result<std::int32_t>;
   static result compute(const resources& res, const container& g, engine e) {
     dyng::mosp::options opt;
@@ -189,6 +193,7 @@ struct cycle_count_case : small_graph_case {
   static constexpr const char* name = "cycle_count";
   [[maybe_unused]] static constexpr const char* alternatives = "engine::automatic or engine::fused";
   static constexpr bool checks_values = true;  ///< on every backend, compute() and set_options()
+  static constexpr bool compute_checks = true;
   using result = dyng::cycle_count::result;
   static result compute(const resources& res, const container& g, engine e) {
     dyng::cycle_count::options opt;
@@ -213,6 +218,7 @@ struct triad_count_case {
   static constexpr const char* name = "triad_count";
   [[maybe_unused]] static constexpr const char* alternatives = "engine::automatic or engine::fused";
   static constexpr bool checks_values = true;
+  static constexpr bool compute_checks = true;
   using container = dyng::hypergraph<std::int32_t, dyng::unweighted>;
   using result = dyng::triad_count::result;
   static container make(const resources& res) {
@@ -260,6 +266,7 @@ struct hyper_sssp_case {
   [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic, engine::fused or engine::operators";
   static constexpr bool checks_values = true;
+  static constexpr bool compute_checks = true;
   using container = dyng::hypergraph<std::int32_t, std::int32_t>;
   using result = dyng::hyper_sssp::result<std::int32_t>;
   static container make(const resources& res) {
@@ -309,6 +316,7 @@ struct label_propagation_case {
   [[maybe_unused]] static constexpr const char* alternatives =
       "engine::automatic or engine::fused, or engine::operators with schedule::damped";
   static constexpr bool checks_values = false;
+  static constexpr bool compute_checks = false;  ///< compute() is IrLP whatever the engine
   using container = dyng::graph<std::int32_t, std::int32_t, float>;
   using result = dyng::label_propagation::result<std::int32_t>;
   /// Two seeds and two unlabelled vertices between them; vertex 4 arrives with the batch.
@@ -490,9 +498,10 @@ class LeanEngine : public ::testing::Test {
 };
 TYPED_TEST_SUITE(LeanEngine, all_cases, case_names);
 
-// A value outside the enumeration stays an invalid_argument_error: from compute() and
-// set_options() on every backend where the algorithm checks its options, and otherwise from an
-// update on cuda, before the commit (the host backends of those ignore the option altogether).
+// A value outside the enumeration is an invalid_argument_error: from compute() and set_options() on
+// every backend where the algorithm checks its options, and otherwise on cuda from compute() (not
+// label_propagation's, which gives its usual result) and from an update before the commit. The host
+// backends of the latter ignore the option altogether.
 TYPED_TEST(LeanEngine, AnInvalidValueStaysAnInvalidArgument) {
   const auto invalid = static_cast<engine>(17);
   for (const backend b : backends_of<TypeParam>()) {
@@ -506,8 +515,12 @@ TYPED_TEST(LeanEngine, AnInvalidValueStaysAnInvalidArgument) {
     const std::uint64_t version = g.version();
     const snapshot before = TypeParam::take(r);
     const auto batch = TypeParam::batch();
-    if (TypeParam::checks_values) {
+    if (TypeParam::compute_checks) {
       EXPECT_THROW((void)TypeParam::compute(res, g, invalid), dyng::invalid_argument_error);
+    } else {
+      EXPECT_EQ(TypeParam::take(TypeParam::compute(res, g, invalid)), before);
+    }
+    if (TypeParam::checks_values) {
       EXPECT_THROW(ask_for(r, invalid), dyng::invalid_argument_error);
       EXPECT_EQ(r.get_options().cuda_engine, engine::automatic);
     } else {
@@ -675,6 +688,10 @@ TEST(LeanEngineImport, SsspAcceptsTheOptionAndMospRefuses) {
     (void)mosp_case::result::from_arrays(res, g, 0, host_view(std::as_const(d)),
                                          host_view(std::as_const(p)), true, multi);
   });
+  multi.cuda_engine = static_cast<engine>(17);
+  EXPECT_THROW((void)mosp_case::result::from_arrays(res, g, 0, host_view(std::as_const(d)),
+                                                    host_view(std::as_const(p)), true, multi),
+               dyng::invalid_argument_error);
   dyng::sssp::options single;
   single.cuda_engine = engine::lean;
   auto tree = sssp_case::result::from_arrays(res, g, 0, d[0], p[0], true, single);

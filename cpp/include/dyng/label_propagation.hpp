@@ -132,7 +132,8 @@ struct options {
    *         schedule::damped only, the fused engine's bits; ADR 0101; not_supported_error from
    *         compute() and update() under schedule::in_place). compute() is IrLP on every engine.
    *         engine::lean does not exist for label_propagation yet: compute() and update() throw
-   *         not_supported_error under both schedules. Ignored on the host backends. */
+   *         not_supported_error under both schedules. A value outside dyng::engine is refused by
+   *         update() only (invalid_argument_error). Ignored on the host backends. */
   engine cuda_engine = engine::automatic;
 };
 
@@ -453,7 +454,8 @@ template <typename vertex_t, typename edge_t>
  *         endpoint out of range, an id listed twice or inserted a second time, a labelled vertex
  *         deleted in the same batch, labels that do not match the insertions), or `g` is not
  *         undirected, or `r` belongs to another backend or device than `res` (move it with
- *         result::clone()); nothing is changed.
+ *         result::clone()), or on cuda the result's options::cuda_engine is not a value of
+ *         dyng::engine; nothing is changed.
  * @throws capacity_error         if an edge does not fit into its row (an edge delivered twice, or
  *         not of the graph the capacities were made for); nothing is changed on the host
  *         backends; on cuda the overflow is found on the device after the batch was applied (the
