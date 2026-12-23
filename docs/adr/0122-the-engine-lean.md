@@ -47,18 +47,36 @@ avoid.
    engine. The message names the call, the algorithm and the engines that exist. In a
    `dyng::update()` of several results one that asks for `lean` refuses for all. `set_options()`
    accepts the value, as it accepts every value of the enumeration; the next cuda `update()`
-   refuses. The host backends ignore the option, as before. A value outside the enumeration is an
-   `invalid_argument_error`. An algorithm whose lean engine cannot take some input (a layout, a
-   parameter) refuses that input in the same way and at the same time, before the commit.
+   refuses. The host backends ignore the option, as before. An algorithm whose lean engine cannot
+   take some input (a layout, a parameter) refuses that input in the same way and at the same time,
+   before the commit.
+
+   A value outside the enumeration (a cast integer) is an `invalid_argument_error` wherever an
+   algorithm reads the value. `cycle_count`, `triad_count` and `hyper_sssp` check it with their
+   other options on every backend, as before. `sssp` and `mosp` now check it on cuda in
+   `compute()`, `update()` and `mosp::result::from_arrays()`, and `label_propagation` in
+   `update()`: there it used to run the operators engine. Not checked, as before: `set_options()`
+   and the host backends of these three, and `label_propagation::compute()`, which runs the same
+   kernel for every engine.
 4. **`engine::automatic` stays what it is.** It never resolves to `lean`, also not where the fused
    engine cannot run. Whether a lean engine becomes the default of an algorithm is decided in a
    release review, with that algorithm's readings of time and memory.
-5. **Suites name their engine before a default changes.** The paper engines stay in the library and
-   selectable as `engine::fused`: they are what the parity gates measure. A benchmark suite that says
-   `automatic` would silently measure another engine on the day the default changes. One does today,
-   `benchmarks/paper/ipdps25_dynamosp_mosp.yaml`. It is not touched here, because its committed
-   records carry that value: the suite and its records change together, before the default of `mosp`
-   does.
+5. **Gates name their engine before a default changes.** The paper engines stay in the library and
+   selectable as `engine::fused`: they are what the parity gates measure. A gate that runs the
+   default would silently measure another engine on the day the default changes, and today most of
+   them do:
+   - every cuda suite in `benchmarks/paper/` runs the default. Only the `mosp` suite writes it down
+     (`ipdps25_dynamosp_mosp.yaml`, `engine: automatic`), and `parity/bench_suite.py` reads and
+     passes that field for `mosp` alone;
+   - the compat programs of `sssp` and `mosp`, `label_propagation` and `hyper_sssp` start from
+     `automatic`. Those of `cycle_count` and `triad_count` have no option for the engine;
+   - the configuration `cuda` of `parity/compare.py` and the `hyper_sssp` replays of the release
+     certificate (`--cuda-engine automatic`, `docs/developer/release.md`) mean the ported kernels
+     and say "default". The `label_propagation` replays do name their engine (`cuda-fused`).
+
+   So before the default of an algorithm changes, its suite, the suite checker, its compat program
+   and its certificate commands must name `fused`. Nothing of this is touched here, because
+   committed records carry the values of today: a suite and its records change together.
 6. **Hooks of the framework.** A problem brings a lean engine as two optional hooks,
    `enact_lean(ctx, new, applied, stats)` for `update()` and `compute_lean(ctx, new, stats)` for
    `compute()`, twins of `enact_fused` and `compute_fused` with the stage `<algo>.enact_lean` and
@@ -73,11 +91,24 @@ avoid.
    entry (`marked(e)`), and whether the entry is in the graph the reader asks for
    (`visible<pass, view>(v, e)`). Two searches, `row_lower_bound` and `row_find`, are written once on
    top of it. The contract:
-   - *One array of rows stands for two graphs.* In a deletion pass the rows hold G_t and a mark says
-     "deleted": a reader of the old graph sees every entry, a reader of the new graph the unmarked
-     ones. In an insertion pass the rows hold G_{t+1} and a mark says "inserted": a reader of the new
-     graph sees every entry, a reader of the old graph the unmarked ones. The pass and the view are
-     template arguments, so a kernel cannot read a mark without saying what it means.
+   - *Two passes, three graphs.* An update deletes, then inserts. The rows of the deletion pass
+     hold G_t and a mark says "deleted"; the rows of the insertion pass hold G_{t+1} and a mark
+     says "inserted". The unmarked entries are the same graph in both passes, the *kept graph*: G_t
+     without the deletions, which is G_{t+1} without the insertions. A reader of the deletion pass
+     can ask for the old graph or the kept graph, a reader of the insertion pass for the new graph
+     or the kept graph.
+   - *A pass cannot show the graph of the other one.* Its rows lack the edges that only the other
+     graph has, and an edge that the batch deletes and inserts again
+     (`apply_summary::cancelled_pairs`) is in both graphs although both passes mark it. The answer
+     would be the kept graph under another name, so asking for it does not compile. An engine that
+     needs both graphs reads each in its pass.
+   - *The marks come from a normalized batch:* a deletion names an edge of G_t, an insertion an
+     edge that G_t lacks or that the batch deletes too. This is what Step 0 of
+     `batch_semantics::as_sets` leaves; under other semantics an engine brings its changes into
+     this form first.
+   - *`visible` and `row_find` name the pass and the view* as template arguments, so a kernel that
+     asks them says what it takes a mark for. `marked(e)` is the raw mark, and its caller has to
+     know the pass; it is there for engines with an ownership rule.
    - *The rows are sorted by id* for the two searches, and an id occurs once in a row. The searches
      compare ids; a mark does not take part in the order.
    - *Nothing writes to a row while a kernel reads it through the accessor.* The device reads are
@@ -87,11 +118,18 @@ avoid.
      sorted list of changes, because not every storage has room for an id per entry.
    - *An engine takes the rows type as a template parameter.* Another storage becomes another rows
      type with the same members, and no engine changes for it.
-8. **Two rows types for the storage that exists.** `compact_rows` reads a compact CSR without marks.
-   `marked_compact_rows` adds the array of change ids that a batch already leaves beside a resident
-   graph (`device_graph::insertion_ids`, and the array of `mark_normalized_deletions()`): an entry is
-   marked if a change is named there. For storage that keeps the mark in the entry the header defines
-   the word, the id in bits 0 to 30 and the mark in bit 31. It defines no such storage.
+8. **Two rows types for the storage that exists.** `compact_rows` reads a compact CSR without
+   marks: a graph that no batch changes, or all of the graph that a pass holds. It cannot tell
+   which entries a batch changes, so it has no `marked()` and refuses the kept graph at compile
+   time. `marked_compact_rows` adds one change id per entry; an entry is marked if a change is
+   named there. For a batch under `batch_semantics::as_sets` on a graph with 32-bit vertex ids such
+   arrays exist today: `mark_normalized_deletions()` makes one over the resident G_t, and
+   `device_graph::insertion_ids` is one of G_{t+1}, but only after a batch that was merged on the
+   device, which also requires a graph without weight columns. After every other batch the graph is
+   uploaded again and `insertion_ids` is empty: every graph of `sssp` and `mosp`, for example.
+   There an engine marks the entries of its changes itself before it reads the pass, as
+   `cycle_count` does today. For storage that keeps the mark in the entry the header defines the
+   word, the id in bits 0 to 30 and the mark in bit 31. It defines no such storage.
    `util/device_csr.cuh` and `util/slack_rows.cuh` stay with the engines that use them, whose code
    does not change.
 9. **ADR 0024 while the lean engines land.** Each of these changes adds an engine beside others that
@@ -111,9 +149,12 @@ avoid.
   without a change to the kit.
 - The accessor is tested without a GPU, because its header also compiles for the host: against a
   host model on every rows type, with eight planted errors that the tests must find (CTests
-  `row_access.mutation.*`), and with a storage of the tests' own (gaps between the rows, the mark in
-  the entry) that shows that the searches do not depend on the layout. The same checks run in device
-  kernels.
+  `row_access.mutation.*`), and with a storage of the tests' own (gaps between the rows, the mark
+  in the entry) that shows that the searches do not depend on the layout. Set batches with edges
+  that they delete and insert again are applied to a graph, and what each view shows is compared
+  with the graphs before and after the batch. The same checks run in device kernels, there with the
+  arrays that the device apply leaves. The questions that must not compile are tests as well
+  (CTests `row_access.static_assert.*`).
 - The accessor must cost nothing. `cpp/tests/util/row_access_probe.cu` holds three pairs of kernels,
   one through the accessor and one with the loop written by hand, each for 32 and 64-bit offsets.
   Built with nvcc 13.1 for sm_86 (preset `parity-cuda`), the two kernels of every pair are the same
@@ -131,5 +172,11 @@ avoid.
   combination of the two would need a meaning.
 - *Falling back to another engine with a warning* instead of refusing: a caller who asks for less
   memory would run out of it, on the graphs where it matters.
-- *A mark with two bits*, one for deletions and one for insertions, would serve a mixed batch in one
-  pass, but it halves the ids that fit beside it, and an update has two passes anyway (invariant I1).
+- *One array of rows for both graphs of a mixed batch*, the union of G_t and G_{t+1} with a mark of
+  two bits (deleted, inserted, both). It would show either graph at any time, but it needs storage
+  that holds the deleted and the inserted entries together, which a compact CSR does not, it halves
+  the ids that fit beside the mark, and an update has two passes anyway (invariant I1).
+- *Views `old_graph` and `new_graph` in both passes*, with the unmarked entries as the graph that
+  the rows do not hold. This is right for a batch that only deletes or only inserts. For a mixed
+  batch it loses edges without a word, and for an edge that is deleted and inserted again it denies
+  an edge that both graphs have.

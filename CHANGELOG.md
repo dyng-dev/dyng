@@ -25,16 +25,20 @@ Before 0.1.0 anything may change.
   `<algo>.enact_lean`), and the conformance kit's comparison of a lean engine with the fused one
   (C4) and its budget (C8). Both are internal (docs/developer/framework.md, conformance.md).
 - `cpp/src/util/row_access.cuh`, the one way the lean engines read the rows of a graph: row ranges,
-  neighbour ids, the mark a running batch puts on an entry and which of the graphs before and after
-  the batch a reader sees, and two searches in a sorted row, over any storage that has these members
-  (ADR 0122). Internal; no engine uses it yet, and the existing engines keep their own readers.
+  neighbour ids, the mark a running batch puts on an entry, and two searches in a sorted row, over
+  any storage that has these members (ADR 0122). A reader says which graph it wants: the one before
+  the batch, the one after it, or the edges the batch leaves alone; a graph that the rows of the
+  running pass cannot show does not compile. Internal; no engine uses it yet, and the existing
+  engines keep their own readers.
 
 ### Changed
 
 - On the cuda backend a value of `cuda_engine` outside `enum class engine` (a cast integer) is an
   `invalid_argument_error` in every `update()`, before anything changes, and in `compute()` of
-  `sssp` and `mosp`. These two and `label_propagation` did not check the value, which fell through
-  to the operators engine.
+  `sssp` and `mosp` and `mosp::result::from_arrays()`, which solves the combined graph. These two
+  algorithms and `label_propagation` did not check the value, which fell through to the operators
+  engine. `label_propagation::compute()` still does not check it: it runs the same kernel for every
+  engine.
 - `VERSION` is 0.5.0.dev0, the development version after the 0.4.0 release.
 - The documented `find_package(dyng 0.5 REQUIRED)` (README.md, docs/getting_started/install.md and
   the tutorial's Op consumer `ci/consumer/op.CMakeLists.txt`) follows the development version,

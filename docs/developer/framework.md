@@ -212,25 +212,51 @@ an engine. The existing engines keep `util/device_csr.cuh` and `util/slack_rows.
 | Member of a rows type | Meaning |
 |---|---|
 | `id_type`, `position_type` | the types of a neighbour id and of an entry's position |
+| `has_marks` | whether the rows know which entries the running batch changes |
 | `row(v)` | the positions of row v: `row_range {begin, end, length()}` |
 | `id(e)` | the neighbour id of entry e |
-| `marked(e)` | whether the running batch marked entry e |
+| `marked(e)` | whether the running batch marked entry e; only if `has_marks` |
 | `visible<pass, view>(v, e)` | whether entry e of row v is in the graph that `view` names |
 
-**One array of rows, two graphs.** An update needs G_t and G_{t+1} (invariant I1), and the two differ
-in few entries. So the rows hold one of them, a mark names the entries that the other one lacks, and
-a reader says which graph it wants. The mark has one meaning per pass:
+**Two passes, three graphs.** An update needs G_t and G_{t+1} (invariant I1). It deletes, then
+inserts, and each pass has the rows of one of the two graphs. A mark says which entries the batch
+changes, and the unmarked entries are the same graph in both passes, the *kept graph*: G_t without the
+deletions, which is G_{t+1} without the insertions. A reader says which graph it wants:
 
-| | The rows hold | A mark says | `row_view::old_graph` sees | `row_view::new_graph` sees | `row_view::all` sees |
-|---|---|---|---|---|---|
-| `row_pass::deletion` | G_t | deleted | every entry | the unmarked entries | every entry |
-| `row_pass::insertion` | G_{t+1} | inserted | the unmarked entries | every entry | every entry |
+| | The rows hold | A mark says | `row_view::old_graph` | `row_view::kept_graph` | `row_view::new_graph` | `row_view::all` |
+|---|---|---|---|---|---|---|
+| `row_pass::deletion` | G_t | deleted | every entry | the unmarked entries | does not compile | every entry |
+| `row_pass::insertion` | G_{t+1} | inserted | does not compile | the unmarked entries | every entry | every entry |
 
-There are two rows types. `compact_rows<id_t, offset_t>` is a compact CSR without marks: every view
-sees every entry. `marked_compact_rows<id_t, offset_t>` adds `change_ids`, the array that a batch
-leaves beside a resident graph today: in a deletion pass the one of `mark_normalized_deletions()`, in
-an insertion pass `device_graph::insertion_ids`. A resident graph that was uploaded has no such array
-(it is empty); read it through `compact_rows`.
+A pass cannot show the graph of the other one, because its rows lack the edges that only the other
+graph has. Read G_t in the deletion pass and G_{t+1} in the insertion pass. Two cases to keep in mind:
+
+- An edge that the batch deletes and inserts again (the documented way to change a weight under
+  `batch_semantics::set()`; `apply_summary::cancelled_pairs` counts them) is in G_t and in G_{t+1}, is
+  marked in both passes, and is not in the kept graph.
+- The kept graph equals G_{t+1} only for a batch without insertions, and G_t only for a batch without
+  deletions.
+
+There are two rows types. `compact_rows<id_t, offset_t>` is a compact CSR without marks: a graph that
+no batch changes, or all of the graph that a pass holds. It cannot tell which entries a batch changes,
+so it has no `marked()`, and asking it for the kept graph does not compile.
+`marked_compact_rows<id_t, offset_t>` adds `change_ids`, one change id or `no_change_id` per entry.
+
+**Where the marks come from.** Two such arrays exist today, both only for `batch_semantics::as_sets`
+and 32-bit vertex ids:
+
+| Pass | Array | Exists |
+|---|---|---|
+| deletion | `mark_normalized_deletions()` over the resident G_t | after the call, for the running batch |
+| insertion | `device_graph::insertion_ids` of G_{t+1} | if the batch was merged on the device: also no weight columns, and the device copy was resident before the batch |
+
+In every other case `insertion_ids` is empty: a weighted graph (all of `sssp` and `mosp`), other batch
+semantics and 64-bit vertex ids are applied on the host, and the device copy is uploaded again. An
+engine that needs the marks of such a pass makes them first, in a kernel that looks up each change in
+its row and writes its id there, as cycle_count's `mark_owners_kernel` does. `compact_rows` is no way
+around it: on an uploaded G_{t+1} it shows the inserted edges like all others. The changes must be
+normalized (a deletion names an edge of G_t, an insertion an edge that G_t lacks or that the batch
+deletes too); under semantics other than `as_sets` the engine sees to that itself.
 
 ```cpp
 // The common neighbours of s and t in the graph after the batch, during the insertion pass.
@@ -264,14 +290,16 @@ The contract:
   a kernel of its own.
 - A weight is not part of a rows type. Weights are separate columns, read at the same position `e`.
 - Neither is ownership. The accessor says that an entry has a change, not which one; an engine with
-  an ownership rule looks the change up in its sorted list of changes.
+  an ownership rule asks `marked(e)` and looks the change up in the sorted list of changes of its
+  pass. `marked(e)` does not name the pass, so its caller has to know it.
 - For storage that keeps the mark in the entry the header defines the word: `row_entry`, the id in
   bits 0 to 30 and the mark in bit 31 (`make_row_entry`, `row_id`, `row_marked`).
 
 The header also compiles for the host, so its logic is tested without a GPU:
-`cpp/tests/util/row_access_test.cpp` compares every rows type with a host model, the CTests
-`row_access.mutation.*` plant one error each and must fail, and `row_access_cuda_test.cu` runs the
-same checks in kernels. A new rows type joins `rows_under_test` in
+`cpp/tests/util/row_access_test.cpp` compares every rows type with a host model and set batches of a
+graph with the graphs before and after them, the CTests `row_access.mutation.*` plant one error each
+and must fail, the CTests `row_access.static_assert.*` ask questions that must not compile, and
+`row_access_cuda_test.cu` runs the same checks in kernels, there with the arrays of the device apply. A new rows type joins `rows_under_test` in
 `cpp/tests/util/row_access_model.hpp`. `cpp/tests/util/row_access_probe.cu` holds pairs of kernels
 that do the same work through the accessor and by hand; their machine code shows that the accessor
 costs nothing.

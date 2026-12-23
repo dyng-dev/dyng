@@ -150,9 +150,11 @@ cooperative kernel). An algorithm may implement Steps 1b-finish as one **fused e
 backend (Tier B); the framework still owns Step 0, the commit, the statistics, the profiler
 stages and the error checks, so a fused kernel runs inside the same pipeline. The default for
 new algorithms is **Tier A**: the steps written with shared operators (advance, filter,
-invalidate_subtree, group_by_owner, count_delta, ...). The option `engine` (`automatic`,
-`fused`, `operators`) selects between them where both exist, and a conformance check requires
-both to give identical results.
+invalidate_subtree, group_by_owner, count_delta, ...). The option `cuda_engine` (`automatic`,
+`fused`, `operators`, `lean`) selects between them where both exist, and a conformance check
+requires all engines of an algorithm to give identical results. `lean` is the name for an engine
+that stores no derived rows and trades time for memory. No algorithm has one yet: on the cuda
+backend it is refused before anything changes, and `automatic` never chooses it.
 
 The framework itself (`problem_base`, the enactors, frontiers and operators) is extracted from
 the first two ported algorithms in milestone M3; it is internal until 0.6.
