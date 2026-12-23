@@ -14,21 +14,32 @@
  * | Member | Meaning |
  * |---|---|
  * | `id_type`, `position_type` | the types of a neighbour id and of an entry's position |
+ * | `has_marks` | whether the rows know which entries the running batch changes |
  * | `row(v)` | the positions of row v, a `row_range<position_type>` (empty rows have begin = end) |
  * | `id(e)` | the neighbour id of entry e, without its mark |
- * | `marked(e)` | whether the running batch marked entry e |
+ * | `marked(e)` | whether the running batch marked entry e (only if `has_marks`) |
  * | `visible<pass, view>(v, e)` | whether entry e of row v is in the graph that `view` names |
  *
- * **Marks.** While a batch runs, one array of rows stands for two graphs, G_t before the batch and
- * G_{t+1} after it, that differ in the marked entries only:
+ * **Marks.** An update deletes, then inserts, and each pass has rows of its own graph. G_t is the
+ * graph before the batch and G_{t+1} the graph after it. Between the passes lies the *kept graph*:
+ * the edges that the batch leaves alone, which is G_t without the deletions and G_{t+1} without the
+ * insertions. A mark tells the entries of the kept graph from the others:
  *
- * | Pass | The rows hold | A mark says | `old_graph` | `new_graph` | `all` |
- * |---|---|---|---|---|---|
- * | `row_pass::deletion` | G_t | deleted | every entry | unmarked entries | every entry |
- * | `row_pass::insertion` | G_{t+1} | inserted | unmarked entries | every entry | every entry |
+ * | Pass | The rows hold | A mark says | `old_graph` | `kept_graph` | `new_graph` | `all` |
+ * |---|---|---|---|---|---|---|
+ * | `row_pass::deletion` | G_t | deleted | every entry | unmarked | does not compile | every entry |
+ * | `row_pass::insertion` | G_{t+1} | inserted | does not compile | unmarked | every entry | every entry |
+ *
+ * So G_t is read in the deletion pass only and G_{t+1} in the insertion pass only: the rows of one do
+ * not have the edges that only the other has. An edge that the batch deletes and inserts again
+ * (apply_summary::cancelled_pairs) is in both graphs, is marked in both passes and is not in the kept
+ * graph. For a batch without insertions the kept graph is G_{t+1}, for one without deletions G_t.
  *
  * **Contract.**
  *
+ * - The changes behind the marks are normalized, as Step 0 of batch_semantics::as_sets leaves them:
+ *   a deletion names an edge of G_t, an insertion an edge that G_t lacks or that the batch deletes
+ *   too. Under other semantics an engine brings its changes into this form before it marks.
  * - The entries of a row are sorted by id and distinct. `row_lower_bound` and `row_find` need it;
  *   the other members do not. Marks do not take part in the order.
  * - Nothing writes to the rows or their marks while a kernel reads them through this header, that
@@ -119,7 +130,7 @@ inline constexpr row_entry row_id_mask = 0x7fffffffU;
 // The graph a reader sees
 // ------------------------------------------------------------------------------------------------
 
-/// What a mark says in this pass, and which graph the rows hold (the table in the file comment).
+/// Which graph the rows hold and what a mark says (the table in the file comment).
 enum class row_pass : std::uint8_t {
   deletion,  ///< the rows hold G_t, a marked entry is deleted by the batch
   insertion  ///< the rows hold G_{t+1}, a marked entry was inserted by the batch
@@ -127,41 +138,58 @@ enum class row_pass : std::uint8_t {
 
 /// The graph a reader wants to see.
 enum class row_view : std::uint8_t {
-  old_graph,  ///< G_t, the graph before the batch
-  new_graph,  ///< G_{t+1}, the graph after the batch
-  all         ///< every entry the rows hold, marked or not
+  old_graph,   ///< G_t, the graph before the batch (deletion pass only)
+  kept_graph,  ///< the edges that the batch leaves alone: G_t without the deletions, which is
+               ///< G_{t+1} without the insertions
+  new_graph,   ///< G_{t+1}, the graph after the batch (insertion pass only)
+  all          ///< every entry the rows hold, marked or not
 };
 
 /**
- * @brief Whether an entry is in the graph that `view` names.
- * @tparam pass What a mark says.
+ * @brief Whether the rows of a pass can show the graph that `view` names.
+ *
+ * A deletion pass has no entry for an edge that only G_{t+1} has, and an insertion pass none for an
+ * edge that only G_t has.
+ * @tparam pass Which graph the rows hold.
+ * @tparam view The graph the reader wants to see.
+ */
+template <row_pass pass, row_view view>
+#ifdef DYNG_MUTATION_ROW_ACCESS_EVERY_VIEW_EXISTS
+inline constexpr bool row_view_exists_v = true;
+#else
+inline constexpr bool row_view_exists_v =
+    view != (pass == row_pass::deletion ? row_view::new_graph : row_view::old_graph);
+#endif
+
+/**
+ * @brief Whether an entry is in the graph that `view` names. A view that the pass cannot show
+ *        (row_view_exists_v) does not compile.
+ * @tparam pass Which graph the rows hold.
  * @tparam view The graph the reader wants to see.
  * @param[in] marked Whether the entry is marked.
- * @return true for every entry without a mark, and for a marked one where the table in the file
- *         comment says "every entry".
+ * @return true for every entry without a mark, and for a marked one unless `view` is the kept graph.
  */
 template <row_pass pass, row_view view>
 [[nodiscard]] DYNG_ROW_FN constexpr bool row_mark_visible(bool marked) {
-#ifdef DYNG_MUTATION_ROW_ACCESS_OLD_SEES_INSERTED
-  if (pass == row_pass::insertion && view == row_view::old_graph) {
+  static_assert(
+      pass != row_pass::deletion || row_view_exists_v<pass, view>,
+      "row_access: a deletion pass cannot show row_view::new_graph: its rows hold G_t and "
+      "lack the inserted edges; row_view::kept_graph is G_t without the deletions");
+  static_assert(
+      pass != row_pass::insertion || row_view_exists_v<pass, view>,
+      "row_access: an insertion pass cannot show row_view::old_graph: its rows hold G_{t+1} "
+      "and lack the deleted edges; row_view::kept_graph is G_{t+1} without the insertions");
+#ifdef DYNG_MUTATION_ROW_ACCESS_KEPT_SEES_INSERTED
+  if (pass == row_pass::insertion) {
     return true;
   }
 #endif
-#ifdef DYNG_MUTATION_ROW_ACCESS_NEW_SEES_DELETED
-  if (pass == row_pass::deletion && view == row_view::new_graph) {
+#ifdef DYNG_MUTATION_ROW_ACCESS_KEPT_SEES_DELETED
+  if (pass == row_pass::deletion) {
     return true;
   }
 #endif
-#ifdef DYNG_MUTATION_ROW_ACCESS_PASSES_SWAPPED
-  constexpr row_pass meaning =
-      pass == row_pass::deletion ? row_pass::insertion : row_pass::deletion;
-#else
-  constexpr row_pass meaning = pass;
-#endif
-  // The one graph that lacks the marked entries.
-  constexpr row_view without_marked =
-      meaning == row_pass::deletion ? row_view::new_graph : row_view::old_graph;
-  return view != without_marked || !marked;
+  return view != row_view::kept_graph || !marked;
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -206,9 +234,12 @@ template <typename id_t, typename offset_t>
 }
 
 /**
- * @brief The rows of a compact CSR without marks: a graph while no batch changes it.
+ * @brief The rows of a compact CSR without marks: one graph, every entry of it.
  *
- * Nothing is marked, so every view of every pass sees every entry.
+ * It is for a graph that no batch changes (compute()), and for the graph that a pass holds when the
+ * reader wants all of it. It cannot tell which entries a batch changes, so it has no `marked()`, and
+ * the kept graph does not compile. In a pass that needs one of them, a graph whose marks nobody
+ * made needs them made first (marked_compact_rows).
  * @tparam id_t     Vertex id type (32 or 64 bits).
  * @tparam offset_t Offset type (32 or 64 bits).
  */
@@ -216,6 +247,8 @@ template <typename id_t, typename offset_t>
 struct compact_rows {
   using id_type = id_t;            ///< neighbour ids
   using position_type = offset_t;  ///< entry positions
+  /// The rows do not know which entries a batch changes.
+  static constexpr bool has_marks = false;
 
   const offset_t* offsets = nullptr;  ///< one more than there are rows
   const id_t* neighbors = nullptr;    ///< the neighbour ids, sorted in each row
@@ -228,20 +261,20 @@ struct compact_rows {
   [[nodiscard]] DYNG_ROW_FN id_t id(offset_t e) const {
     return row_load(neighbors + e);
   }
-  /// @brief Whether an entry is marked. @return false.
-  [[nodiscard]] DYNG_ROW_FN bool marked(offset_t /*e*/) const {
-    return false;
-  }
   /**
-   * @brief Whether an entry is in the graph that `view` names.
-   * @tparam pass What a mark says.
+   * @brief Whether an entry is in the graph that `view` names: the graph that the rows of the pass
+   *        hold, or `all`. The kept graph does not compile.
+   * @tparam pass Which graph the rows hold.
    * @tparam view The graph the reader wants to see.
-   * @param[in] e The position.
    * @return true.
    */
   template <row_pass pass, row_view view>
-  [[nodiscard]] DYNG_ROW_FN bool visible(id_t /*row*/, offset_t e) const {
-    return row_mark_visible<pass, view>(marked(e));
+  [[nodiscard]] DYNG_ROW_FN bool visible(id_t /*row*/, offset_t /*e*/) const {
+    static_assert(view != row_view::kept_graph,
+                  "row_access: compact_rows has no marks, so it cannot show row_view::kept_graph: "
+                  "every entry would count as kept; build the marks of the pass and read the rows "
+                  "through marked_compact_rows");
+    return row_mark_visible<pass, view>(false);
   }
 };
 
@@ -250,13 +283,22 @@ struct compact_rows {
 inline constexpr std::int32_t row_no_change_id = 0x7f7f7f7f;
 
 /**
- * @brief The rows of a compact CSR whose marks are the change ids of its entries: the arrays that a
- *        batch leaves beside a resident graph today.
+ * @brief The rows of a compact CSR with one change id per entry, the marks. An entry is marked if a
+ *        change is named there; which one it is does not matter here.
  *
- * In a deletion pass `change_ids` is the array of mark_normalized_deletions() over G_t, in an
- * insertion pass device_graph::insertion_ids of G_{t+1}. An entry is marked if a change is named
- * there; which one it is does not matter here. The array must exist: a graph without one is read
- * through compact_rows.
+ * The array belongs to one pass. Two are made today, both for batch_semantics::as_sets and 32-bit
+ * vertex ids:
+ *
+ * - deletion pass: mark_normalized_deletions() over the resident G_t, made for each batch;
+ * - insertion pass: device_graph::insertion_ids of G_{t+1}, only if the batch was merged on the
+ *   device, which also takes a graph without weight columns whose device copy was resident before the
+ *   batch (graph_access::apply()). It names the insertions of the batch that made this state, so
+ *   it says nothing about the next one.
+ *
+ * In every other case (a weighted graph, other batch semantics, 64-bit vertex ids, a graph that was
+ * uploaded after the batch) `insertion_ids` is empty, and an engine marks the entries of its changes
+ * itself before it reads the pass, as cycle_count does (mark_owners_kernel). An empty array is not
+ * a pass without changes, and compact_rows does not replace it.
  * @tparam id_t     Vertex id type (32 or 64 bits).
  * @tparam offset_t Offset type (32 or 64 bits).
  */
@@ -264,6 +306,8 @@ template <typename id_t, typename offset_t>
 struct marked_compact_rows {
   using id_type = id_t;            ///< neighbour ids
   using position_type = offset_t;  ///< entry positions
+  /// The rows know which entries the running batch changes.
+  static constexpr bool has_marks = true;
 
   const offset_t* offsets = nullptr;         ///< one more than there are rows
   const id_t* neighbors = nullptr;           ///< the neighbour ids, sorted in each row
@@ -287,7 +331,7 @@ struct marked_compact_rows {
   }
   /**
    * @brief Whether an entry is in the graph that `view` names.
-   * @tparam pass What a mark says.
+   * @tparam pass Which graph the rows hold and what a mark says.
    * @tparam view The graph the reader wants to see.
    * @param[in] e The position.
    * @return row_mark_visible() of its mark.
@@ -329,7 +373,7 @@ template <typename rows_t>
 
 /**
  * @brief Find the entry `target` of a row in the graph that `view` names.
- * @tparam pass   What a mark says.
+ * @tparam pass   Which graph the rows hold and what a mark says.
  * @tparam view   The graph the reader wants to see.
  * @tparam rows_t A rows type (see the file comment).
  * @param[in]  rows   The rows, sorted by id.

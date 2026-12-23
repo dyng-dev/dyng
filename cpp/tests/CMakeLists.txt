@@ -1845,6 +1845,33 @@ if(DYNG_ENABLE_CUDA)
   target_include_directories(dyng_row_access_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_row_access_cuda_tests)
 endif()
+# Questions that the rows of a pass cannot answer do not compile (name|define|expected message).
+foreach(
+  _case
+  "control||"
+  "new_graph_in_a_deletion_pass|-DDYNG_CF_NEW_IN_DELETION|a deletion pass cannot show row_view::new_graph"
+  "old_graph_in_an_insertion_pass|-DDYNG_CF_OLD_IN_INSERTION|an insertion pass cannot show row_view::old_graph"
+  "find_in_the_wrong_graph|-DDYNG_CF_FIND_OLD|an insertion pass cannot show row_view::old_graph"
+  "kept_graph_without_marks|-DDYNG_CF_KEPT_WITHOUT_MARKS|compact_rows has no marks"
+  "find_kept_without_marks|-DDYNG_CF_FIND_KEPT|compact_rows has no marks"
+  "mark_without_marks|-DDYNG_CF_MARKED|no member named .*marked"
+)
+  string(REPLACE "|" ";" _parts "${_case}")
+  list(GET _parts 0 _name)
+  list(GET _parts 1 _define)
+  list(GET _parts 2 _message)
+  add_test(NAME row_access.static_assert.${_name}
+           COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -fsyntax-only ${_define}
+                   ${_dyng_framework_cf_includes}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/row_access_views.cpp
+  )
+  set_tests_properties(row_access.static_assert.${_name} PROPERTIES LABELS "cpu;row_access")
+  if(NOT _message STREQUAL "")
+    set_tests_properties(
+      row_access.static_assert.${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_message}"
+    )
+  endif()
+endforeach()
 # Its planted errors: the host test built with one DYNG_MUTATION_ROW_ACCESS_<NAME> each must fail,
 # and the control built the same way without one must pass. The accessor is a header, so no copy of
 # the library is needed. CTests row_access.mutation.<name>, labels cpu;mutation;row_access.
@@ -1854,9 +1881,9 @@ if(DYNG_MUTATION_TESTS)
     ITEMS control
           id_keeps_mark
           find_ignores_view
-          passes_swapped
-          old_sees_inserted
-          new_sees_deleted
+          kept_sees_inserted
+          kept_sees_deleted
+          every_view_exists
           offset_32
           length_plus_one
           no_change_is_marked

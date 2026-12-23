@@ -111,7 +111,7 @@ __global__ void unmarked_sum_accessor(detail::marked_compact_rows<std::uint32_t,
   std::uint64_t sum = 0;
   const auto range = rows.row(v);
   for (offset_t e = range.begin; e < range.end; ++e) {
-    if (rows.template visible<row_pass::deletion, row_view::new_graph>(v, e)) {
+    if (rows.template visible<row_pass::deletion, row_view::kept_graph>(v, e)) {
       sum += rows.id(e);
     }
   }
