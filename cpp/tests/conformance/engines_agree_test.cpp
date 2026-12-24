@@ -2,16 +2,20 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file engines_agree_test.cpp
- * @brief The kit's check C4 (fused engine == operators engine) exercised on a host backend. The
+ * @brief The kit's check C4 (fused engine == operators engine == lean engine) exercised on a host
+ *        backend. The
  *        only real algorithm with both engines on one backend is sssp on CUDA (since M7), which
  *        the CUDA conformance suite checks on a GPU; this test runs everywhere. The framework's
  *        fake levels_problem has both engines (Tier A hooks and enact_fused), so test_traits over
- *        it make C4 compare, pass for a correct fused engine, and fail for a broken one.
+ *        it make C4 compare, pass for a correct fused engine, and fail for a broken one. The
+ *        fake's third engine (enact_lean) does the same for the comparison with engine::lean, which
+ *        no algorithm has yet.
  */
 #include "conformance/conformance.hpp"
 #include "framework/fake_problems.hpp"
 
 #include <dyng/core/backend.hpp>
+#include <dyng/core/error.hpp>
 #include <dyng/core/registry.hpp>
 #include <dyng/core/resources.hpp>
 #include <dyng/core/types.hpp>
@@ -105,6 +109,98 @@ TEST(ConformanceKit, C4ComparesTheTwoEnginesOfAHostBackend) {
 TEST(ConformanceKit, C4FailsWhenTheEnginesDisagree) {
   EXPECT_NONFATAL_FAILURE((void)engines_agree_on_sequential_with_a_broken_fused_engine(),
                           "same<traits>(fused->take(), operators->take())");
+}
+
+// --- the third engine ----------------------------------------------------------------------------
+
+/// What the lean engine of the traits below does.
+enum class lean_engine {
+  correct,  ///< the fake's
+  broken,   ///< the fake's, and every update then corrupts one level
+  missing   ///< compute() refuses engine::lean, as every algorithm does today
+};
+
+/// A levels result with the engine that it was computed with.
+struct three_engine_run {
+  fakes::levels_result r;                       ///< the result
+  fakes::hook_log log;                          ///< the hook calls (unused)
+  dyng::engine used = dyng::engine::automatic;  ///< the engine of compute() and of every update
+};
+
+/// test_traits of the fake with its three engines; the fused and the operators engine are correct.
+template <lean_engine kind>
+struct three_engine_traits : levels_traits<false> {
+  template <typename graph_type>
+  using result = three_engine_run;
+
+  static fakes::levels_options options_of(dyng::engine e) {
+    fakes::levels_options opt;
+    opt.fused = e == dyng::engine::fused;
+    opt.lean = e == dyng::engine::lean;
+    return opt;
+  }
+  template <typename graph_type>
+  static three_engine_run compute(const dyng::resources& res, const graph_type& g, dyng::engine e) {
+    if (kind == lean_engine::missing && e == dyng::engine::lean) {
+      throw dyng::not_supported_error("test_levels::compute: there is no lean engine");
+    }
+    three_engine_run run;
+    run.used = e;
+    run.r = fakes::compute_levels(res, g, 0, run.log, options_of(e));
+    return run;
+  }
+  template <typename graph_type>
+  static stats update(const dyng::resources& res, graph_type& g,
+                      const dyng::edge_batch_view<std::int32_t, dyng::unweighted>& batch,
+                      three_engine_run& run) {
+    const stats s =
+        fw::update_one<fakes::levels_problem>(res, g, batch, run.r, run.log, options_of(run.used));
+    if (kind == lean_engine::broken && run.used == dyng::engine::lean && run.r.level.size() > 1) {
+      run.r.level[1] += 1;  // a lean engine with a bug
+    }
+    return s;
+  }
+  template <typename graph_type>
+  static snapshot take(const dyng::resources& /*res*/, const three_engine_run& run) {
+    return run.r.level;
+  }
+};
+
+template <lean_engine kind>
+struct three_engine_case {
+  using traits = three_engine_traits<kind>;
+  using graph_type = graph_t;
+};
+
+/// C4's comparison of the fused engine with `other` on the sequential backend.
+template <lean_engine kind>
+bool fused_agrees_with(dyng::engine other) {
+  return dyng::conformance::kit_detail::engines_agree<three_engine_case<kind>>(
+      {dyng::backend::sequential}, other);
+}
+
+bool lean_engine_agrees_on_sequential_with_a_broken_one() {
+  return fused_agrees_with<lean_engine::broken>(dyng::engine::lean);
+}
+
+TEST(ConformanceKit, C4ComparesAThirdEngine) {
+  EXPECT_TRUE(fused_agrees_with<lean_engine::correct>(dyng::engine::operators));
+  EXPECT_TRUE(fused_agrees_with<lean_engine::correct>(dyng::engine::lean))
+      << "C4 did not compare: the fake has a lean engine on the sequential backend";
+}
+
+TEST(ConformanceKit, C4FailsWhenTheThirdEngineDisagrees) {
+  // The comparison with the operators engine does not see the broken lean engine; the one with
+  // the lean engine must.
+  EXPECT_TRUE(fused_agrees_with<lean_engine::broken>(dyng::engine::operators));
+  EXPECT_NONFATAL_FAILURE((void)lean_engine_agrees_on_sequential_with_a_broken_one(),
+                          "same<traits>(fused->take(), operators->take())");
+}
+
+TEST(ConformanceKit, C4LeavesOutAMissingThirdEngine) {
+  EXPECT_FALSE(fused_agrees_with<lean_engine::missing>(dyng::engine::lean))
+      << "compute() refuses engine::lean: there is nothing to compare";
+  EXPECT_TRUE(fused_agrees_with<lean_engine::missing>(dyng::engine::operators));
 }
 
 }  // namespace

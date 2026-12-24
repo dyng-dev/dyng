@@ -85,7 +85,8 @@ struct options {
   /// tunable: it changes the schedule, never the result.
   std::int64_t delta = 0;
   /// Engine of the CUDA backend for the K sssp updates and the combined solve (see
-  /// sssp::options::cuda_engine); ignored by the host backends. A tunable.
+  /// sssp::options::cuda_engine); ignored by the host backends. engine::lean does not exist for
+  /// mosp yet: compute(), update() and result::from_arrays() throw not_supported_error. A tunable.
   engine cuda_engine = engine::automatic;
   /// Compute the path costs (Step 3's last line) in compute() and update(). Changeable with
   /// result::set_options(), but not a tunable in sssp's sense: it decides what the result holds.
@@ -318,11 +319,13 @@ class result {
    *                         options select (opt.num_objectives, or every weight column).
    * @return The result, matching `g.version()`.
    * @throws invalid_argument_error if a check fails (the sssp checks of a tree, K, the options), the
-   *         lists are not in host memory, `g` belongs to another backend than `res`, or an array
+   *         lists are not in host memory, `g` belongs to another backend than `res`, an array
    *         in device memory must be copied and the copy policy is copy_policy::error (as
-   *         sssp::result::from_arrays()).
+   *         sssp::result::from_arrays()), or on cuda opt.cuda_engine is not a value of
+   *         dyng::engine.
    * @throws not_supported_error    if the backend of `res` is not built, an array is in device
-   *         memory and CUDA is not built, or on cuda if the engine of opt.cuda_engine cannot run.
+   *         memory and CUDA is not built, or on cuda if the engine of opt.cuda_engine cannot run
+   *         (as in compute()).
    * @throws out_of_memory_error    if host or device memory cannot be allocated.
    * @throws cuda_error             if the CUDA runtime reports an error.
    * @throws not_supported_error    if `g` does not have row_layout::compact (slotted and slack
@@ -425,9 +428,11 @@ namespace dyng::mosp {
  *         preference below 1, not one preference per objective (or none), lcm above
  *         max_preference_scale, num_objectives out of [0, num_weights], more than max_objectives
  *         objectives, a negative delta), a weight is below 1, the graph stores no in-edges or has
- *         no weight column, or `g` belongs to another backend than `res`.
+ *         no weight column, `g` belongs to another backend than `res`, or on cuda
+ *         options::cuda_engine is not a value of dyng::engine.
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         of options::cuda_engine cannot run.
+ *         of options::cuda_engine cannot run (engine::fused without cooperative launch,
+ *         engine::lean).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (cuda backend).
  * @throws not_supported_error    if `g` does not have row_layout::compact (slotted and slack
@@ -475,12 +480,13 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         graph, or `r` was left unusable by a failed update.
  * @throws invalid_argument_error if a batch id or weight is invalid or the batch has insertions
  *         with another number of weights than the graph (a batch without insertions is accepted
- *         whatever its number of weights), `g` or `r` belongs to another backend than `res`, or a
- *         batch array must be copied and the copy policy is copy_policy::error (nothing is
- *         changed); or, for trees imported without validation, as sssp::update() (then the graph
+ *         whatever its number of weights), `g` or `r` belongs to another backend than `res`, a
+ *         batch array must be copied and the copy policy is copy_policy::error, or on cuda the
+ *         result's options::cuda_engine is not a value of dyng::engine (nothing is changed); or,
+ *         for trees imported without validation, as sssp::update() (then the graph
  *         was updated and `r` is left unusable).
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         cannot run (nothing is changed).
+ *         of the result's options::cuda_engine cannot run (as in compute(); nothing is changed).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (after the batch was
  *         applied, `r` is left unusable).

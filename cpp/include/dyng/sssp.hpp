@@ -86,7 +86,9 @@ struct options {
   /// persistent cooperative kernel (MOSP-CUDA's sospUpdateGpu) and throws not_supported_error on a
   /// device without cooperative launch; engine::operators runs the multi-kernel operators engine
   /// (the same bytes, on any device); engine::automatic runs the fused engine where it can and the
-  /// operators engine otherwise. A tunable: it changes the schedule, never the result.
+  /// operators engine otherwise. engine::lean (an engine that stores no derived rows) does not
+  /// exist for sssp yet: compute() and update() throw not_supported_error. A tunable: it changes
+  /// the schedule, never the result.
   engine cuda_engine = engine::automatic;
   /// O(n) checks on imported trees in result::from_arrays() (rooted at the source, no parent
   /// cycle, distances in range).
@@ -390,10 +392,12 @@ namespace dyng::sssp {
  * @param[in] opt    Options.
  * @return The result, matching `g.version()`.
  * @throws invalid_argument_error if the source or the objective is out of range, a weight of the
- *         objective is below 1, the graph stores no in-edges, distances could exceed 62 bits, or
- *         `g` belongs to another backend than `res`.
+ *         objective is below 1, the graph stores no in-edges, distances could exceed 62 bits, `g`
+ *         belongs to another backend than `res`, or on cuda options::cuda_engine is not a value of
+ *         dyng::engine.
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         of options::cuda_engine cannot run (engine::fused without cooperative launch).
+ *         of options::cuda_engine cannot run (engine::fused without cooperative launch,
+ *         engine::lean).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (cuda backend).
  * @throws not_supported_error    if `g` does not have row_layout::compact (slotted and slack
@@ -448,12 +452,13 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         graph (or on an earlier state of a graph variable that was reassigned since), or `r` was
  *         left unusable by a failed update.
  * @throws invalid_argument_error if a batch id or weight is invalid, `g` or `r` belongs to
- *         another backend than `res`, or a batch array must be copied and the copy policy is
- *         copy_policy::error (nothing is changed); or, only for a tree imported without
+ *         another backend than `res`, a batch array must be copied and the copy policy is
+ *         copy_policy::error, or on cuda the result's options::cuda_engine is not a value of
+ *         dyng::engine (nothing is changed); or, only for a tree imported without
  *         validation, if the tree has a parent cycle or (cuda) a distance outside the packing bound
  *         (then the graph was updated and `r` is left unusable).
  * @throws not_supported_error    if the backend of `res` is not built, or on cuda if the engine
- *         of the result's options::cuda_engine cannot run (nothing is changed).
+ *         of the result's options::cuda_engine cannot run (as in compute(); nothing is changed).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
  * @throws cuda_error             if the CUDA runtime reports an error (cuda backend; after the
  *         batch was applied, `r` is left unusable).

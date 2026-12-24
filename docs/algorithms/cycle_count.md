@@ -161,7 +161,7 @@ file, `--batch FILE` reads it back); `--backend` and `--threads` choose the back
 | `max_length` | -1 | longest counted length (>= 2), or -1: no bound. The histogram has min(k, max(n, 2)) + 1 entries (no simple cycle is longer than n), so a bound far above n costs nothing. Without a bound see Section 5 for the cost per backend. Fixed at `compute()` |
 | `method` | `search_method::johnson` | the search (the only one); fixed at `compute()` |
 | `mode` | `cycle_mode::simple` | static simple cycles (time-window and temporal modes: 0.5); fixed at `compute()` |
-| `cuda_engine` | `engine::automatic` | cuda only: `automatic` and `fused` run the fused kernels (Tier B); `operators` throws `not_supported_error` (no operators engine in 0.1) |
+| `cuda_engine` | `engine::automatic` | cuda only: `automatic` and `fused` run the fused kernels (Tier B); `operators` and `lean` throw `not_supported_error` (no operators engine in 0.1, and no lean engine yet) |
 | `scheduler` | `cuda_scheduler::work_queue` | cuda `compute()` only: the work queue, or `naive` (one thread per root; the original's debugging and parity path) |
 | `work_items` | `cuda_work_items::automatic` | cuda `compute()` with the work queue: `roots`, `edges` (r -> v1, v1 > r), `two_hop` (r -> v1 -> v2, numbered implicitly), or `automatic` (the original's rule: edges up to k = 3 and at k = 4 below 16 edges per vertex, two-hop otherwise). Every cycle has exactly one prefix of each kind: the counts never depend on it |
 

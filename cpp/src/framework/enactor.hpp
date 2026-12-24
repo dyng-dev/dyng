@@ -17,6 +17,7 @@
  *     ... the commit (G_t -> G_{t+1}, once for every result) ...
  *     after_commit(ctx, new_view, applied, stats):
  *         resume -> Tier B: enact_fused
+ *                   lean:   enact_lean (an engine that stores no derived rows)
  *                   Tier A: identify_affected -> seed
  *                           -> { FP: loop until is_converged (stage loop, cap + on_limit,
  *                                    the problem's own budget: over_budget -> recompute)
@@ -28,22 +29,28 @@
  * guarantee), and stays visible to every hook through context::chosen_engine() (cycle_count's
  * count(-) on G_t runs the engine's own subtraction). The default choice of engine::automatic is
  * backend-aware: fused when the problem has a fused engine and fused_available(ctx) says it can
- * run here, otherwise operators; a problem with both tiers must say where its fused engine runs
- * (fused_available or select_engine; framework/conformance.hpp checks it).
+ * run here, otherwise operators, and never lean; a problem with both tiers must say where its
+ * fused engine runs (fused_available or select_engine; framework/conformance.hpp checks it). A
+ * lean engine (enact_lean, compute_lean) runs only when the problem's select_engine returns
+ * engine::lean, so a problem with a lean hook must provide select_engine; engine::lean without
+ * the hook is refused like the other missing engines, and a value outside the enumeration is an
+ * invalid_argument_error.
  *
  * static_enactor<problem_t>::run(ctx, view) runs compute(): reset -> seed_static (stage seed) ->
  * { FP: loop until is_converged | AG: count (stage count) } -> finalize, or compute_fused (stage
- * enact_fused), then the device error check.
+ * enact_fused) or compute_lean (stage enact_lean), then the device error check.
  *
  * Stages are named "<algo>.<hook>" (problem_t::name); a hook the problem does not implement is
  * neither called nor staged. The enactor sets the common update_stats it decides: engine_used
- * (fused when enact_fused ran, operators otherwise; finalize may refine it), converged (false only
- * under on_limit::report) and fallback_used (on_limit::fallback_recompute, or the problem's own
- * budget spent: over_budget). The problem fills the
- * rest (affected, iterations, frontier_visits and its own counters) in finalize or enact_fused.
+ * (fused when enact_fused ran, lean when enact_lean ran, operators otherwise; finalize may refine
+ * it), converged (false only under on_limit::report) and fallback_used
+ * (on_limit::fallback_recompute, or the problem's own budget spent: over_budget). The problem fills
+ * the rest (affected, iterations, frontier_visits and its own counters) in finalize, enact_fused or
+ * enact_lean.
  */
 #pragma once
 
+#include "core/engine_checks.hpp"
 #include "framework/budgets.hpp"
 #include "framework/conformance.hpp"
 #include "framework/context.hpp"
@@ -85,6 +92,9 @@ struct hook_stages {
   std::string reset;              ///< "<algo>.reset" (compute())
   std::string update_function;    ///< "<algo>::update" (messages)
   std::string compute_function;   ///< "<algo>::compute" (messages)
+  /// "<algo>.enact_lean" (the lean engine, update and compute). Last: the backends read the other
+  /// names through a reference, so their object code stays the one from before this name.
+  std::string enact_lean;
 
   /**
    * @brief The names of an algorithm.
@@ -112,6 +122,7 @@ struct hook_stages {
     s.reset = a + ".reset";
     s.update_function = a + "::update";
     s.compute_function = a + "::compute";
+    s.enact_lean = a + ".enact_lean";
     return s;
   }
 };
@@ -155,12 +166,13 @@ bool fused_can_run(problem_t& p, context& ctx) {
 /**
  * The engine of a run, checked: the problem's select_engine (default engine::automatic), with
  * engine::automatic resolved to fused when the problem has a fused engine that can run here
- * (fused_can_run) and to operators otherwise.
+ * (fused_can_run) and to operators otherwise (never to lean).
  * @throws not_supported_error if the chosen engine does not exist for the problem or cannot run on
  *         this backend (the enactor calls this before anything is changed).
+ * @throws invalid_argument_error if select_engine returns a value outside the enumeration.
  */
 template <typename problem_t>
-engine choose_engine(problem_t& p, context& ctx, bool has_fused, bool has_operators,
+engine choose_engine(problem_t& p, context& ctx, bool has_fused, bool has_operators, bool has_lean,
                      const std::string& function) {
   using chosen_t = decltype(p.select_engine(ctx));
   engine e = engine::automatic;
@@ -192,6 +204,16 @@ engine choose_engine(problem_t& p, context& ctx, bool has_fused, bool has_operat
         ": there is no operators engine for this backend in this release; use engine::fused "
         "or engine::automatic"));
   }
+  if (e == engine::lean && !has_lean) {
+    throw not_supported_error(concat_message(
+        "dyng: ", function, ": there is no lean engine in this release; use ",
+        has_operators
+            ? (has_fused ? "engine::operators, engine::fused or " : "engine::operators or ")
+            : (has_fused ? "engine::fused or " : ""),
+        "engine::automatic"));
+  }
+  DYNG_EXPECTS(is_engine(e), function, ": the engine holds the invalid value ",
+               static_cast<int>(e));
   return e;
 }
 
@@ -290,19 +312,21 @@ class update_enactor {
    * not_supported_error before the commit: the graph and the result stay unchanged. The choice is
    * kept for after_commit() and readable by every hook through ctx.chosen_engine().
    * @tparam applied_t What the commit will report (framework::applied_batch for graphs): it
-   *                   decides whether the problem has a fused engine.
+   *                   decides whether the problem has a fused and a lean engine.
    * @tparam batch_t   The requested batch (framework::requested_batch for graphs).
    * @param[in,out] ctx   The run's context.
    * @param[in]     g     G_t.
    * @param[in]     batch The requested batch.
    * @throws not_supported_error if the chosen engine does not exist or cannot run here, or the
    *                             convergence policy asks for a fallback the problem cannot make.
+   * @throws invalid_argument_error if select_engine returns a value outside the enumeration.
    * @throws what the hooks throw; the recorded device errors (throw_device_errors).
    */
   template <typename applied_t, typename batch_t>
   void before_commit(context& ctx, old_view<container_type> g, const batch_t& batch) {
     static_assert(check_update_hooks<problem_t, applied_t>());
     constexpr bool has_fused = hook_detail::has_enact_fused<problem_t, applied_t>::value;
+    constexpr bool has_lean = hook_detail::has_enact_lean<problem_t, applied_t>::value;
     constexpr bool has_operators =
         problem_t::problem_family == family::fixed_point
             ? hook_detail::has_loop<problem_t>::value
@@ -313,8 +337,8 @@ class update_enactor {
     if constexpr (is_provided_v<decltype(p_.begin_update(ctx, g, batch))>) {
       p_.begin_update(ctx, g, batch);
     }
-    chosen_ =
-        enactor_detail::choose_engine(p_, ctx, has_fused, has_operators, names.update_function);
+    chosen_ = enactor_detail::choose_engine(p_, ctx, has_fused, has_operators, has_lean,
+                                            names.update_function);
     if constexpr (problem_t::problem_family == family::fixed_point &&
                   !hook_detail::has_recompute<problem_t>::value) {
       if (chosen_ == engine::operators &&
@@ -347,8 +371,9 @@ class update_enactor {
 
   /**
    * @brief The algorithm phase on G_{t+1}: resume, then the engine chosen in before_commit():
-   *        Tier B (enact_fused) or Tier A (identify_affected, seed, loop or count(+), finalize);
-   *        then the device error check and the budget check of both halves.
+   *        Tier B (enact_fused), the lean engine (enact_lean) or Tier A (identify_affected, seed,
+   *        loop or count(+), finalize); then the device error check and the budget check of both
+   *        halves.
    * @tparam applied_t What the commit reports (framework::applied_batch for graphs).
    * @param[in,out] ctx     The run's context.
    * @param[in]     g       G_{t+1}.
@@ -364,6 +389,7 @@ class update_enactor {
                     stats_type& stats) {
     static_assert(check_update_hooks<problem_t, applied_t>());
     constexpr bool has_fused = hook_detail::has_enact_fused<problem_t, applied_t>::value;
+    constexpr bool has_lean = hook_detail::has_enact_lean<problem_t, applied_t>::value;
     constexpr bool has_operators =
         problem_t::problem_family == family::fixed_point
             ? hook_detail::has_loop<problem_t>::value
@@ -385,6 +411,12 @@ class update_enactor {
         stats.engine_used = engine::fused;
         scoped_stage stage(res, names.enact_fused);
         p_.enact_fused(ctx, g, applied, stats);
+      }
+    } else if (chosen_ == engine::lean) {
+      if constexpr (has_lean) {
+        stats.engine_used = engine::lean;
+        scoped_stage stage(res, names.enact_lean);
+        p_.enact_lean(ctx, g, applied, stats);
       }
     } else {
       if constexpr (has_operators) {
@@ -461,7 +493,7 @@ class update_enactor {
 
 /**
  * @brief Runs compute() of one problem: reset -> seed_static -> loop | count -> finalize, or
- *        compute_fused (see the file comment).
+ *        compute_fused, or compute_lean (see the file comment).
  * @tparam problem_t The problem (framework/problem.hpp).
  */
 template <typename problem_t>
@@ -490,10 +522,12 @@ class static_enactor {
    *                             fallback_recompute, which compute() cannot fall back from).
    * @throws not_supported_error if the chosen engine does not exist for the problem or cannot run
    *                             on this backend.
+   * @throws invalid_argument_error if select_engine returns a value outside the enumeration.
    * @throws what the hooks throw; the recorded device errors (throw_device_errors).
    */
   stats_type run(context& ctx, new_view<container_type> g) {
     constexpr bool has_fused = hook_detail::has_compute_fused<problem_t>::value;
+    constexpr bool has_lean = hook_detail::has_compute_lean<problem_t>::value;
     constexpr bool has_operators =
         problem_t::problem_family == family::fixed_point
             ? hook_detail::has_loop<problem_t>::value
@@ -501,14 +535,20 @@ class static_enactor {
     const hook_stages& names = stages_of<problem_t>();
     const resources& res = ctx.res();
     stats_type stats;
-    const engine chosen =
-        enactor_detail::choose_engine(p_, ctx, has_fused, has_operators, names.compute_function);
+    const engine chosen = enactor_detail::choose_engine(p_, ctx, has_fused, has_operators, has_lean,
+                                                        names.compute_function);
     ctx.set_chosen_engine(chosen);
     if (chosen == engine::fused) {
       if constexpr (has_fused) {
         stats.engine_used = engine::fused;
         scoped_stage stage(res, names.enact_fused);
         p_.compute_fused(ctx, g, stats);
+      }
+    } else if (chosen == engine::lean) {
+      if constexpr (has_lean) {
+        stats.engine_used = engine::lean;
+        scoped_stage stage(res, names.enact_lean);
+        p_.compute_lean(ctx, g, stats);
       }
     } else {
       if constexpr (has_operators) {

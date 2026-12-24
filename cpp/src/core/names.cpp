@@ -21,6 +21,8 @@ std::string_view to_string(engine e) noexcept {
       return "fused";
     case engine::operators:
       return "operators";
+    case engine::lean:
+      return "lean";
   }
   return "unknown";
 }

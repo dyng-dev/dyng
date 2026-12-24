@@ -56,7 +56,8 @@ void bind_resources(nb::module_& m) {
   nb::enum_<engine>(m, "Engine", "An update engine.")
       .value("automatic", engine::automatic)
       .value("fused", engine::fused)
-      .value("operators", engine::operators);
+      .value("operators", engine::operators)
+      .value("lean", engine::lean);
   nb::enum_<determinism>(m, "Determinism", "What two runs agree on.")
       .value("bitwise", determinism::bitwise)
       .value("exact_value", determinism::exact_value)

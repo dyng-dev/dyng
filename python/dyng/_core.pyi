@@ -52,6 +52,8 @@ class Engine(enum.Enum):
 
     operators = 2
 
+    lean = 3
+
 class Determinism(enum.Enum):
     """What two runs agree on."""
 

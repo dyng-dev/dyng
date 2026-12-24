@@ -4,7 +4,9 @@
  * @file enactor_test.cpp
  * @brief The framework itself (PLAN Sections 4.5.1-4.5.5) with the two fake problems of
  *        fake_problems.hpp: the fixed hook order of both enactors and both families, one profiler
- *        stage per implemented hook, the old_view / new_view split (I1), the convergence cap and
+ *        stage per implemented hook, the old_view / new_view split (I1), the lean engine
+ *        (enact_lean / compute_lean: never picked by automatic, refused before the commit without
+ *        the hook), the convergence cap and
  *        the on_limit policies (I3), Tier B, the device error check, the budget of the algorithm
  *        phase (I9), the participant adapter and run_update composition (one commit for several
  *        problems, equal to separate updates on copies of the graph).
@@ -450,6 +452,358 @@ TEST(UpdateEnactor, TheChosenEngineIsVisibleThroughTheContext) {
   EXPECT_EQ(ctx.chosen_engine(), dyng::engine::automatic);
   ctx.set_chosen_engine(dyng::engine::fused);
   EXPECT_EQ(ctx.chosen_engine(), dyng::engine::fused);
+}
+
+// --- the lean engine (enact_lean / compute_lean): dispatch, stage, never automatic ----------------
+
+/// The single-result update of the pairs fake with an engine of the caller.
+pairs_stats update_pairs_with(const resources& res, graph_type& g,
+                              const dyng::edge_batch<std::int32_t, dyng::unweighted>& b,
+                              pairs_result& r, hook_log& log, dyng::engine e) {
+  return fw::update_one<pairs_problem>(res, g, b.view(), r, log,
+                                       dyng::test::framework_fakes::misbehaviour{}, e);
+}
+
+/// Whether any call of the log starts with `hook`.
+bool ran(const hook_log& log, std::string_view hook) {
+  return std::any_of(log.calls.begin(), log.calls.end(),
+                     [hook](const std::string& call) { return call.rfind(hook, 0) == 0; });
+}
+
+TEST(LeanEngine, ReplacesIdentifyAffectedToFinalizeOfAFixedPoint) {
+  resources res = resources::sequential();
+  dyng::profiler prof;
+  graph_type g = make_graph(res, 5, path(4));  // vertex 4 is unreachable
+  hook_log log;
+  levels_options opt;
+  opt.lean = true;
+  res.attach_profiler(&prof);
+  levels_result r = compute_levels(res, g, 0, log, opt);
+  res.attach_profiler(nullptr);
+  EXPECT_EQ(r.level, (std::vector<std::int32_t>{0, 1, 2, 3, -1}));
+  EXPECT_EQ(log.calls, (strings{"compute_lean@0"}));
+  EXPECT_EQ(stage_names(prof), (strings{"test_levels.enact_lean"}));
+
+  log.calls.clear();
+  dyng::profiler update_prof;
+  res.attach_profiler(&update_prof);
+  const levels_stats s = update_levels(res, g, make_batch({{1, 2}}, {{0, 4}, {4, 2}}), r, log, opt);
+  res.attach_profiler(nullptr);
+  EXPECT_EQ(r.level, bfs(g, 0));
+  // The framework still owns Step 0, before_apply and the commit.
+  EXPECT_EQ(log.calls, (strings{"begin_update@0", "prepare@0", "before_apply@0", "resume@1",
+                                "enact_lean@1", "end_update@1"}));
+  EXPECT_EQ(stage_names(update_prof),
+            (strings{"test_levels.update", "test_levels.normalize", "test_levels.prepare",
+                     "test_levels.before_apply", "test_levels.commit", "test_levels.enact_lean"}));
+  EXPECT_EQ(s.engine_used, dyng::engine::lean);
+  EXPECT_EQ(s.affected, 1);
+  EXPECT_TRUE(s.converged);
+  EXPECT_FALSE(s.fallback_used);
+}
+
+TEST(LeanEngine, SubtractsOnTheOldGraphInAnAggregateDelta) {
+  resources res = resources::sequential();
+  dyng::profiler prof;
+  graph_type g = make_graph(res, 4, {{0, 1}, {1, 0}, {1, 2}, {2, 1}, {2, 3}});
+  hook_log log;
+  res.attach_profiler(&prof);
+  pairs_result r = compute_pairs(res, g, log, dyng::engine::lean);
+  res.attach_profiler(nullptr);
+  ASSERT_EQ(r.pairs, 2);
+  EXPECT_EQ(log.calls, (strings{"compute_lean@0"}));
+  EXPECT_EQ(stage_names(prof), (strings{"test_pairs.enact_lean"}));
+
+  log.calls.clear();
+  dyng::profiler update_prof;
+  res.attach_profiler(&update_prof);
+  const pairs_stats s =
+      update_pairs_with(res, g, make_batch({{0, 1}, {1, 0}}, {{3, 2}}), r, log, dyng::engine::lean);
+  res.attach_profiler(nullptr);
+  // count(-) on G_t runs for every engine and sees the choice.
+  EXPECT_EQ(log.calls, (strings{"begin_update@0", "normalize@0", "count_minus_lean@0",
+                                "enact_lean@1", "end_update@1"}));
+  EXPECT_EQ(stage_names(update_prof),
+            (strings{"test_pairs.update", "test_pairs.normalize", "test_pairs.count_minus",
+                     "test_pairs.commit", "test_pairs.enact_lean"}));
+  EXPECT_EQ(s.engine_used, dyng::engine::lean);
+  EXPECT_EQ(s.removed, 1);
+  EXPECT_EQ(s.added, 1);
+  EXPECT_EQ(r.pairs, 2);
+}
+
+TEST(LeanEngine, UpdateChainsEqualComputeAfterEveryBatch) {
+  std::mt19937_64 rng(20261222);
+  const resources res = resources::sequential();
+  std::int64_t moved = 0;   // batches that changed a level
+  std::int64_t paired = 0;  // batches that added or removed a pair
+  for (int trial = 0; trial < 20; ++trial) {
+    constexpr std::int32_t n = 9;
+    std::uniform_int_distribution<std::int32_t> vertex(0, n - 1);
+    std::set<edge> present;
+    for (int i = 0; i < 25; ++i) {
+      const edge e{vertex(rng), vertex(rng)};
+      if (e.first != e.second) {
+        present.insert(e);
+      }
+    }
+    const std::vector<edge> edges(present.begin(), present.end());
+    graph_type g_levels = make_graph(res, n, edges);
+    graph_type g_pairs = make_graph(res, n, edges);
+    levels_options opt;
+    opt.lean = true;
+    hook_log log;
+    levels_result levels = compute_levels(res, g_levels, 0, log, opt);
+    pairs_result pairs = compute_pairs(res, g_pairs, log, dyng::engine::lean);
+    for (int step = 0; step < 8; ++step) {
+      SCOPED_TRACE(std::to_string(trial) + "/" + std::to_string(step));
+      std::vector<edge> del;
+      std::vector<edge> ins;
+      for (int i = 0; i < 8; ++i) {
+        const edge e{vertex(rng), vertex(rng)};
+        if (e.first == e.second) {
+          continue;
+        }
+        std::vector<edge>& list = (i % 2 == 0) ? del : ins;
+        list.push_back(e);
+        if (i % 4 >= 2) {
+          list.emplace_back(e.second, e.first);  // both edges of a pair in one batch
+        }
+      }
+      const auto b = make_batch(del, ins);
+      const levels_stats sl = update_levels(res, g_levels, b, levels, log, opt);
+      const pairs_stats sp = update_pairs_with(res, g_pairs, b, pairs, log, dyng::engine::lean);
+      EXPECT_EQ(sl.engine_used, dyng::engine::lean);
+      EXPECT_EQ(sp.engine_used, dyng::engine::lean);
+      moved += sl.affected > 0 ? 1 : 0;
+      paired += sp.added + sp.removed > 0 ? 1 : 0;
+      // The oracles are the other engines' compute() on the new graph.
+      hook_log unused;
+      ASSERT_EQ(levels.level, bfs(g_levels, 0));
+      ASSERT_EQ(pairs.pairs, compute_pairs(res, g_pairs, unused).pairs);
+    }
+  }
+  EXPECT_GT(moved, 0);
+  EXPECT_GT(paired, 0);
+}
+
+// Three engines take turns on one result: each reads the state that another left.
+TEST(LeanEngine, TakesTurnsWithTheOtherEngines) {
+  const resources res = resources::sequential();
+  graph_type g = make_graph(res, 6, path(4));
+  hook_log log;
+  levels_result levels = compute_levels(res, g, 0, log);
+  const std::vector<std::vector<edge>> batches = {{{0, 3}}, {{3, 4}}, {{4, 5}}, {{0, 5}}, {{5, 2}}};
+  int step = 0;
+  for (const auto& ins : batches) {
+    SCOPED_TRACE(step);
+    levels_options opt;
+    opt.lean = step % 3 == 0;
+    opt.fused = step % 3 == 1;
+    const levels_stats s = update_levels(res, g, make_batch({}, ins), levels, log, opt);
+    EXPECT_EQ(s.engine_used, opt.lean    ? dyng::engine::lean
+                             : opt.fused ? dyng::engine::fused
+                                         : dyng::engine::operators);
+    EXPECT_EQ(levels.level, bfs(g, 0));
+    ++step;
+  }
+}
+
+/// A fused engine that cannot run here and a lean one, no operators engine; select_engine returns
+/// the engine it was given.
+class fused_and_lean_problem : public tiny_problem<fused_and_lean_problem> {
+ public:
+  static constexpr std::string_view name = "test_fused_and_lean";  ///< stage prefix
+  fused_and_lean_problem(tiny_result& r, dyng::engine e) : tiny_problem(r), engine_(e) {}
+  [[nodiscard]] dyng::engine select_engine(fw::context& /*ctx*/) const noexcept {
+    return engine_;
+  }
+  [[nodiscard]] bool fused_available(fw::context& /*ctx*/) const noexcept {
+    return false;
+  }
+  void enact_fused(fw::context& /*ctx*/, fw::new_view<graph_type> /*g*/,
+                   const fw::applied_batch<std::int32_t>& /*applied*/, tiny_stats& /*s*/) {
+    ADD_FAILURE() << "the fused engine ran where it cannot run";
+  }
+  void enact_lean(fw::context& /*ctx*/, fw::new_view<graph_type> /*g*/,
+                  const fw::applied_batch<std::int32_t>& /*applied*/, tiny_stats& /*s*/) {}
+  void compute_fused(fw::context& /*ctx*/, fw::new_view<graph_type> /*g*/, tiny_stats& /*s*/) {
+    ADD_FAILURE() << "the fused engine ran where it cannot run";
+  }
+  void compute_lean(fw::context& /*ctx*/, fw::new_view<graph_type> /*g*/, tiny_stats& /*s*/) {}
+
+ private:
+  dyng::engine engine_;
+};
+
+// engine::automatic is never resolved to the lean engine: with a Tier A engine it takes that one
+// or the fused one, and a problem that has nothing else here is refused.
+TEST(LeanEngine, AutomaticNeverPicksIt) {
+  const resources res = resources::sequential();
+  for (const bool fused_runs : {false, true}) {
+    SCOPED_TRACE(fused_runs ? "fused runs" : "fused does not run");
+    graph_type g = make_graph(res, 4, path(3));
+    hook_log log;
+    levels_options opt;
+    opt.automatic = true;
+    opt.lean = true;  // ignored: select_engine returns engine::automatic
+    opt.fused_runs = fused_runs;
+    levels_result r = compute_levels(res, g, 0, log, opt);
+    const levels_stats s = update_levels(res, g, make_batch({}, {{2, 3}}), r, log, opt);
+    EXPECT_EQ(s.engine_used, fused_runs ? dyng::engine::fused : dyng::engine::operators);
+    EXPECT_FALSE(ran(log, "enact_lean"));
+    EXPECT_FALSE(ran(log, "compute_lean"));
+  }
+  {
+    graph_type g = make_graph(res, 3, {{0, 1}});
+    hook_log log;
+    pairs_result r = compute_pairs(res, g, log, dyng::engine::automatic);
+    const pairs_stats s =
+        update_pairs_with(res, g, make_batch({}, {{1, 0}}), r, log, dyng::engine::automatic);
+    EXPECT_EQ(s.engine_used, dyng::engine::operators);
+    EXPECT_FALSE(ran(log, "enact_lean"));
+    EXPECT_FALSE(ran(log, "compute_lean"));
+    EXPECT_FALSE(ran(log, "count_minus_lean"));
+  }
+  graph_type g = make_graph(res, 3, path(3));
+  tiny_result r;
+  fw::stamp_result(r.version, r.graph_state, g);
+  const auto b = make_batch({}, {{2, 0}});
+  EXPECT_THROW(
+      (void)fw::update_one<fused_and_lean_problem>(res, g, b.view(), r, dyng::engine::automatic),
+      dyng::not_supported_error);
+  EXPECT_EQ(g.version(), 0U);
+  EXPECT_FALSE(r.poisoned);
+  fused_and_lean_problem p(r, dyng::engine::automatic);
+  fw::context ctx(res, fused_and_lean_problem::name);
+  fw::static_enactor<fused_and_lean_problem> enactor(p);
+  EXPECT_THROW((void)enactor.run(ctx, fw::new_view<graph_type>(g)), dyng::not_supported_error);
+  // Asked for by name it runs.
+  const tiny_stats s =
+      fw::update_one<fused_and_lean_problem>(res, g, b.view(), r, dyng::engine::lean);
+  EXPECT_EQ(s.engine_used, dyng::engine::lean);
+  EXPECT_EQ(g.version(), 1U);
+}
+
+/// Tier A only (no lean hook); select_engine returns the engine it was given.
+class loop_only_problem : public tiny_problem<loop_only_problem> {
+ public:
+  static constexpr std::string_view name = "test_loop_only";  ///< stage prefix
+  loop_only_problem(tiny_result& r, dyng::engine e) : tiny_problem(r), engine_(e) {}
+  [[nodiscard]] dyng::engine select_engine(fw::context& /*ctx*/) const noexcept {
+    return engine_;
+  }
+  void loop(fw::context& /*ctx*/, fw::new_view<graph_type> /*g*/, fw::internal_frontier& /*in*/,
+            fw::internal_frontier& /*out*/) {
+    ++rounds;
+  }
+  static inline int rounds = 0;  ///< the rounds of every instance
+
+ private:
+  dyng::engine engine_;
+};
+
+/// The text of the exception_t that `f` throws ("" and a failure if it throws none).
+template <typename exception_t, typename function_t>
+std::string message_of(function_t&& f) {
+  try {
+    f();
+  } catch (const exception_t& e) {
+    return e.what();
+  }
+  ADD_FAILURE() << "the call did not throw";
+  return {};
+}
+
+TEST(LeanEngine, WithoutTheHookItIsRefusedBeforeTheCommit) {
+  const resources res = resources::sequential();
+  graph_type g = make_graph(res, 3, path(3));
+  tiny_result r;
+  fw::stamp_result(r.version, r.graph_state, g);
+  loop_only_problem::rounds = 0;
+  const auto b = make_batch({}, {{2, 0}});
+  const std::string update_message = message_of<dyng::not_supported_error>(
+      [&] { (void)fw::update_one<loop_only_problem>(res, g, b.view(), r, dyng::engine::lean); });
+  EXPECT_NE(update_message.find("test_loop_only::update: there is no lean engine"),
+            std::string::npos)
+      << update_message;
+  EXPECT_NE(update_message.find("use engine::operators or engine::automatic"), std::string::npos)
+      << update_message;
+  EXPECT_EQ(g.version(), 0U);
+  EXPECT_EQ(g.num_edges(), 2);
+  EXPECT_FALSE(r.poisoned);
+
+  loop_only_problem p(r, dyng::engine::lean);
+  fw::context ctx(res, loop_only_problem::name);
+  fw::static_enactor<loop_only_problem> enactor(p);
+  const std::string compute_message = message_of<dyng::not_supported_error>(
+      [&] { (void)enactor.run(ctx, fw::new_view<graph_type>(g)); });
+  EXPECT_NE(compute_message.find("test_loop_only::compute: there is no lean engine"),
+            std::string::npos)
+      << compute_message;
+  EXPECT_EQ(loop_only_problem::rounds, 0);
+
+  // The same result updates normally afterwards.
+  const tiny_stats s =
+      fw::update_one<loop_only_problem>(res, g, b.view(), r, dyng::engine::operators);
+  EXPECT_EQ(s.engine_used, dyng::engine::operators);
+  EXPECT_EQ(g.version(), 1U);
+}
+
+// One participant without a lean engine refuses for the whole call: nothing is committed and the
+// other result stays usable.
+TEST(LeanEngine, ARefusalInACompositionChangesNoResult) {
+  const resources res = resources::sequential();
+  graph_type g = make_graph(res, 4, path(3));
+  hook_log log;
+  levels_result levels = compute_levels(res, g, 0, log);
+  const std::vector<std::int32_t> before = levels.level;
+  tiny_result tiny;
+  fw::stamp_result(tiny.version, tiny.graph_state, g);
+  const auto b = make_batch({}, {{2, 3}});
+  for (const bool lean_first : {true, false}) {
+    SCOPED_TRACE(lean_first ? "the refusing result first" : "the refusing result last");
+    levels_stats levels_out;
+    tiny_stats tiny_out;
+    fw::problem_participant<levels_problem> p1(levels_out, levels, log);
+    fw::problem_participant<loop_only_problem> p2(tiny_out, tiny, dyng::engine::lean);
+    using participant =
+        dyng::detail::update_participant<std::int32_t, std::int64_t, dyng::unweighted>;
+    participant* list[] = {&p1, &p2};
+    if (lean_first) {
+      std::swap(list[0], list[1]);
+    }
+    EXPECT_THROW((void)dyng::detail::run_update(res, g, b.view(), list, 2, "update.commit"),
+                 dyng::not_supported_error);
+    EXPECT_EQ(g.version(), 0U);
+    EXPECT_EQ(levels.level, before);
+    EXPECT_EQ(levels.version, 0U);
+    EXPECT_FALSE(levels.poisoned);
+    EXPECT_FALSE(tiny.poisoned);
+  }
+  (void)update_levels(res, g, b, levels, log);
+  EXPECT_EQ(levels.level, bfs(g, 0));
+}
+
+// A value outside the enumeration never reaches an engine.
+TEST(LeanEngine, AnInvalidEngineIsRefusedBeforeTheCommit) {
+  const resources res = resources::sequential();
+  graph_type g = make_graph(res, 3, path(3));
+  tiny_result r;
+  fw::stamp_result(r.version, r.graph_state, g);
+  const auto b = make_batch({}, {{2, 0}});
+  for (const int value : {4, 17}) {
+    SCOPED_TRACE(value);
+    const auto e = static_cast<dyng::engine>(value);
+    EXPECT_THROW((void)fw::update_one<loop_only_problem>(res, g, b.view(), r, e),
+                 dyng::invalid_argument_error);
+    EXPECT_EQ(g.version(), 0U);
+    EXPECT_FALSE(r.poisoned);
+    loop_only_problem p(r, e);
+    fw::context ctx(res, loop_only_problem::name);
+    fw::static_enactor<loop_only_problem> enactor(p);
+    EXPECT_THROW((void)enactor.run(ctx, fw::new_view<graph_type>(g)), dyng::invalid_argument_error);
+  }
 }
 
 // --- convergence cap and on_limit (I3) -----------------------------------------------------------

@@ -77,7 +77,7 @@ __all__ = ["Options", "Stats", "Result", "compute", "update"]
 
 ScheduleName = Literal["in_place", "damped"]
 OnLimitName = Literal["error", "report", "fallback_recompute"]
-EngineName = Literal["automatic", "fused", "operators"]
+EngineName = Literal["automatic", "fused", "operators", "lean"]
 
 
 @dataclass
@@ -102,6 +102,9 @@ class Options:
             ``"damped"`` (1/2-damped Jacobi; bitwise per backend).
         cuda_engine: The CUDA engine of :func:`update`: ``"automatic"`` (the fused engine),
             ``"fused"`` or ``"operators"`` (damped only); ignored by the sequential backend.
+            ``"lean"`` is reserved for an engine that stores no derived rows, which
+            label_propagation does not have yet: :class:`~dyng.NotSupportedError` on cuda, from
+            :func:`compute` too.
     """
 
     similarity_threshold: float | None = None
@@ -366,7 +369,8 @@ def compute(
             0 or 1; an invalid option.
         NotSupportedError: a graph of another type, OpenMP resources (use
             ``dyng.Resources("sequential")``), or on cuda ``cuda_engine="operators"`` with
-            ``update_schedule="in_place"`` (the operators engine runs ``"damped"`` only).
+            ``update_schedule="in_place"`` (the operators engine runs ``"damped"`` only) or
+            ``cuda_engine="lean"`` (there is no such engine yet).
         ConvergenceError: the iteration cap was reached under ``on_iteration_limit`` other than
             ``"report"``.
         OutOfMemoryError: host or device memory cannot be allocated.
@@ -402,8 +406,8 @@ def update(
         StaleResultError: ``result`` does not match the graph's current state.
         InvalidArgumentError: an invalid id, label or weight in the batch (nothing is changed).
         NotSupportedError: compact rows, OpenMP resources, or an engine the schedule does not
-            have (on cuda ``cuda_engine="operators"`` with ``update_schedule="in_place"``);
-            nothing is changed.
+            have (on cuda ``cuda_engine="operators"`` with ``update_schedule="in_place"``, or
+            ``cuda_engine="lean"``); nothing is changed.
         CapacityError: a slotted row overflows: on the sequential backend nothing is changed; on
             cuda the overflow is found on the device after the batch was applied, so the graph is
             updated and poisoned and ``result`` is unusable.

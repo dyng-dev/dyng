@@ -8,8 +8,37 @@ Before 0.1.0 anything may change.
 
 ## [Unreleased]
 
+### Added
+
+- `dyng::engine::lean`, a fourth value of `enum class engine`, and its name `"lean"`: Python's
+  `cuda_engine="lean"` in the `Options` of `sssp`, `mosp`, `cycle_count`, `triad_count`,
+  `label_propagation` and `hyper_sssp`, and `--cuda-engine lean` on the command line. It is the
+  name for an engine that stores no derived rows and trades time for memory; it gives the results
+  of the other engines. **No algorithm has one yet**: on the cuda backend `compute()` and
+  `update()` throw `not_supported_error` (Python: `NotSupportedError`) before anything changes,
+  with a message that names the engines that exist, and so does `mosp::result::from_arrays()`,
+  which solves the combined graph. The host backends ignore the option, as before, and
+  `engine::automatic` never chooses it. This changes a frozen declaration, `enum class engine`: the
+  value is appended, so the other values, the defaults and every existing call keep their meaning;
+  a `switch` over the engines without a `default` gets a compiler warning.
+- The framework's third pair of engine hooks, `enact_lean` and `compute_lean` (stage
+  `<algo>.enact_lean`), and the conformance kit's comparison of a lean engine with the fused one
+  (C4) and its budget (C8). Both are internal (docs/developer/framework.md, conformance.md).
+- `cpp/src/util/row_access.cuh`, the one way the lean engines read the rows of a graph: row ranges,
+  neighbour ids, the mark a running batch puts on an entry, and two searches in a sorted row, over
+  any storage that has these members (ADR 0122). A reader says which graph it wants: the one before
+  the batch, the one after it, or the edges the batch leaves alone; a graph that the rows of the
+  running pass cannot show does not compile. Internal; no engine uses it yet, and the existing
+  engines keep their own readers.
+
 ### Changed
 
+- On the cuda backend a value of `cuda_engine` outside `enum class engine` (a cast integer) is an
+  `invalid_argument_error` in every `update()`, before anything changes, and in `compute()` of
+  `sssp` and `mosp` and `mosp::result::from_arrays()`, which solves the combined graph. These two
+  algorithms and `label_propagation` did not check the value, which fell through to the operators
+  engine. `label_propagation::compute()` still does not check it: it runs the same kernel for every
+  engine.
 - `VERSION` is 0.5.0.dev0, the development version after the 0.4.0 release.
 - The documented `find_package(dyng 0.5 REQUIRED)` (README.md, docs/getting_started/install.md and
   the tutorial's Op consumer `ci/consumer/op.CMakeLists.txt`) follows the development version,

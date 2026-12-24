@@ -83,13 +83,14 @@ class Options:
         kind: The pattern: ``"h_motif"`` (30 bins), ``"stathyper_type1"``,
             ``"stathyper_type2"`` or ``"stathyper_type3"`` (one bin each), or a
             :class:`Pattern`.
-        cuda_engine: ``"automatic"`` or ``"fused"`` (the wedge engine); ``"operators"`` raises
-            :class:`~dyng.NotSupportedError` on cuda (triad_count has no operators engine).
+        cuda_engine: ``"automatic"`` or ``"fused"`` (the wedge engine); ``"operators"`` and
+            ``"lean"`` raise :class:`~dyng.NotSupportedError` on cuda (triad_count has no
+            operators engine, and no lean engine, one that stores no derived rows, yet).
             Ignored by the host backends.
     """
 
     kind: PatternName | Pattern = "h_motif"
-    cuda_engine: Literal["automatic", "fused", "operators"] = "automatic"
+    cuda_engine: Literal["automatic", "fused", "operators", "lean"] = "automatic"
 
     def _to_native(self) -> Any:
         o = native.TriadCountOptions()
@@ -296,7 +297,8 @@ def compute(
             on a hypergraph built with ``line_graph="none"`` or ``store_v2h=False`` (the message
             names the property); ``"h_motif"`` or type 3 on a hypergraph of 2,147,483,647
             vertices.
-        NotSupportedError: ``cuda_engine="operators"`` on cuda, or an unavailable backend.
+        NotSupportedError: ``cuda_engine="operators"`` or ``"lean"`` on cuda, or an unavailable
+            backend.
         CapacityError: a count exceeds 2^64 - 1.
         OutOfMemoryError: host or device memory cannot be allocated (also a ``MemoryError``).
     """

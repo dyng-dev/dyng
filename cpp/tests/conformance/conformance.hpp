@@ -16,7 +16,7 @@
  * | C1  | update(empty batch) leaves the result unchanged, affected == 0 |
  * | C2  | the oracle over random graphs x sizes x batch mixes x 3 batches: oracle = compute: after every batch the result equals compute(G_i) (and an independent oracle, if the traits have one); oracle = reference: both are near the converged reference |
  * | C3  | the backends agree (sequential == OpenMP == CUDA) at the declared level, deterministic counters included |
- * | C4  | fused engine == operators engine where a backend has both |
+ * | C4  | fused engine == operators engine, and fused engine == lean engine, where a backend has both |
  * | C5  | a batch followed by its inverse returns the original result (history-independent algorithms; by content where the traits give content_snapshot) |
  * | C6  | two runs give identical output and deterministic counters |
  * | C7  | invalid input is rejected with the documented exception (nothing changes) or counted as skipped |
@@ -625,16 +625,16 @@ typename axis<case_t>::model_type model_of(size_class size, std::mt19937_64& rng
 }
 
 /**
- * C4 on `backends`: where a backend runs both a fused and an operators engine (compute() with
- * engine::fused and engine::operators, and the updates report different stats::engine_used), the
- * two results agree at the traits' level and so do the deterministic counters, after compute()
- * and after each of three consecutive batches, for every preset, the small and medium sizes and
- * every applicable batch mix. Returns whether some backend compared (C4 is skipped otherwise);
- * stops at the first disagreement. Also used by the kit's own test with a fake two-engine
- * algorithm (engines_agree_test.cpp).
+ * C4 on `backends`: where a backend runs both the fused engine and the engine `other`
+ * (engine::operators or engine::lean: compute() with engine::fused and with `other`, and the
+ * updates report different stats::engine_used), the two results agree at the traits' level and so
+ * do the deterministic counters, after compute() and after each of three consecutive batches, for
+ * every preset, the small and medium sizes and every applicable batch mix. Returns whether some
+ * backend compared (C4 is skipped if no engine compared); stops at the first disagreement. Also
+ * used by the kit's own test with a fake algorithm of several engines (engines_agree_test.cpp).
  */
 template <typename case_t>
-bool engines_agree(const std::vector<backend>& backends) {
+bool engines_agree(const std::vector<backend>& backends, engine other = engine::operators) {
   using traits = typename case_t::traits;
   using ct = axis<case_t>;
   bool compared = false;
@@ -653,15 +653,16 @@ bool engines_agree(const std::vector<backend>& backends) {
                               static_cast<std::uint64_t>(mix));
           typename ct::model_type model = model_of<case_t>(size, rng);
           std::optional<chain<case_t>> fused;
-          std::optional<chain<case_t>> operators;
+          std::optional<chain<case_t>> operators;  // the chain of `other`
           try {
             fused.emplace(resources_for<case_t>(b), model, p.props, engine::fused);
-            operators.emplace(resources_for<case_t>(b), model, p.props, engine::operators);
+            operators.emplace(resources_for<case_t>(b), model, p.props, other);
           } catch (const not_supported_error&) {
-            break;  // this backend has one engine
+            break;  // this backend does not have both engines
           }
           if (!same<traits>(fused->take(), operators->take())) {
-            ADD_FAILURE() << "compute(): the fused and the operators engine disagree";
+            ADD_FAILURE() << "compute(): the fused and the " << to_string(other)
+                          << " engine disagree";
             return true;
           }
           for (int step = 0; step < 3; ++step) {
@@ -1418,12 +1419,19 @@ TYPED_TEST_P(conformance, C3_BackendsAgree) {
   }
 }
 
-// C4: the fused engine equals the operators engine where a backend has both.
+// C4: the fused engine equals the operators engine and the lean engine where a backend has both.
 TYPED_TEST_P(conformance, C4_EnginesAgree) {
   using traits = typename TypeParam::traits;
-  if (!kit_detail::engines_agree<TypeParam>(kit_detail::backends<traits>())) {
+  const std::vector<backend> backends = kit_detail::backends<traits>();
+  bool compared = false;
+  for (const engine other : {engine::operators, engine::lean}) {
+    SCOPED_TRACE("fused against " + std::string(to_string(other)));
+    // Every engine is compared, whatever the one before it returned.
+    compared = kit_detail::engines_agree<TypeParam>(backends, other) || compared;
+  }
+  if (!compared) {
     GTEST_SKIP() << "no backend of " << traits::name
-                 << " in this build has both a fused and an operators engine";
+                 << " in this build has a fused engine and an operators or a lean engine";
   }
 }
 
@@ -1536,8 +1544,9 @@ TYPED_TEST_P(conformance, C7_InvalidInputIsRejectedOrCounted) {
 }
 
 // C8: budgets of the algorithm phase once reserved (DYNG_DEBUG_BUDGETS builds; invariant I9),
-// with engine::automatic and, where a backend has a second engine, engine::operators (a device
-// without cooperative launch runs that engine under engine::automatic: M7).
+// with engine::automatic and, where a backend has them, engine::operators (a device without
+// cooperative launch runs that engine under engine::automatic: M7) and engine::lean. Each engine
+// is measured once.
 TYPED_TEST_P(conformance, C8_TheAlgorithmPhaseStaysWithinItsBudget) {
   using traits = typename TypeParam::traits;
   using ct = kit_detail::axis<TypeParam>;
@@ -1558,11 +1567,15 @@ TYPED_TEST_P(conformance, C8_TheAlgorithmPhaseStaysWithinItsBudget) {
             continue;
           }
           SCOPED_TRACE("mix " + std::string(to_string(mix)));
-          std::optional<engine> automatic_ran;  // the engine engine::automatic chose
-          for (const engine e : {engine::automatic, engine::operators}) {
-            SCOPED_TRACE(e == engine::automatic ? "engine automatic" : "engine operators");
-            if (e == engine::operators && automatic_ran == engine::operators) {
-              break;  // engine::automatic already measured the operators engine
+          std::vector<engine> measured_engines;  // what engine_used said of the measured updates
+          const auto already_measured = [&measured_engines](engine e) {
+            return std::find(measured_engines.begin(), measured_engines.end(), e) !=
+                   measured_engines.end();
+          };
+          for (const engine e : {engine::automatic, engine::operators, engine::lean}) {
+            SCOPED_TRACE("engine " + std::string(to_string(e)));
+            if (already_measured(e)) {
+              continue;  // engine::automatic already measured this engine
             }
             std::mt19937_64 rng(8000 + static_cast<std::uint64_t>(mix));
             typename ct::model_type model = kit_detail::model_of<TypeParam>(size, rng);
@@ -1578,13 +1591,13 @@ TYPED_TEST_P(conformance, C8_TheAlgorithmPhaseStaysWithinItsBudget) {
             fw::budget_report report;
             typename traits::stats stats{};
             bool counted = false;
-            bool single_engine = false;
+            bool missing_engine = false;
             for (int attempt = 0; attempt < 5; ++attempt) {
               std::optional<kit_detail::chain<TypeParam>> warm;
               try {
                 warm.emplace(res, base, p.props, e);
               } catch (const not_supported_error&) {
-                single_engine = true;  // the backend does not run this engine
+                missing_engine = true;  // the backend does not run this engine
                 break;
               }
               (void)warm->step(ct::batch_of(gen));
@@ -1606,12 +1619,10 @@ TYPED_TEST_P(conformance, C8_TheAlgorithmPhaseStaysWithinItsBudget) {
             if (::testing::Test::HasFailure()) {
               return;
             }
-            if (single_engine || (e == engine::operators && automatic_ran == stats.engine_used)) {
-              break;  // the backend has one engine (or ignores the choice)
+            if (missing_engine || already_measured(stats.engine_used)) {
+              continue;  // the backend does not have this engine (or ignores the choice)
             }
-            if (e == engine::automatic) {
-              automatic_ran = stats.engine_used;
-            }
+            measured_engines.push_back(stats.engine_used);
             EXPECT_TRUE(report.measured);
             EXPECT_FALSE(report.reserving())
                 << "the steady-state update still reserved (" << report.used.reservations

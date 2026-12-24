@@ -729,6 +729,8 @@ foreach(
   "aggregate_delta_without_count_minus|-DDYNG_CF_AG_NO_MINUS|count.context&, old_view"
   "participant_without_target|-DDYNG_CF_NO_TARGET|must provide `const void. target"
   "mixed_tiers_without_engine_choice|-DDYNG_CF_MIXED_TIERS|must say where its fused engine runs"
+  "enact_lean_without_select_engine|-DDYNG_CF_LEAN_NO_SELECT|lean engine .enact_lean. must provide `engine select_engine"
+  "compute_lean_without_select_engine|-DDYNG_CF_COMPUTE_LEAN_NO_SELECT|lean engine .compute_lean. must provide `engine select_engine"
 )
   string(REPLACE "|" ";" _parts "${_case}")
   list(GET _parts 0 _name)
@@ -1824,6 +1826,98 @@ if(DYNG_MUTATION_TESTS)
   )
 endif()
 
+# The row accessor of the lean engines (util/row_access.cuh, ADR 0122): one set of checks against a
+# host model (util/row_access_model.hpp), on the host and in device kernels. row_access_probe.cu
+# holds the pairs of kernels, through the accessor and by hand, whose machine code is compared.
+dyng_add_test(
+  NAME dyng_row_access_tests
+  SOURCES util/row_access_test.cpp
+  LABELS cpu util
+)
+target_include_directories(dyng_row_access_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+if(DYNG_ENABLE_CUDA)
+  dyng_add_test(
+    NAME dyng_row_access_cuda_tests
+    SOURCES util/row_access_cuda_test.cu util/row_access_probe.cu
+    LABELS gpu util
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_row_access_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_row_access_cuda_tests)
+endif()
+# Questions that the rows of a pass cannot answer do not compile (name|define|expected message).
+foreach(
+  _case
+  "control||"
+  "new_graph_in_a_deletion_pass|-DDYNG_CF_NEW_IN_DELETION|a deletion pass cannot show row_view::new_graph"
+  "old_graph_in_an_insertion_pass|-DDYNG_CF_OLD_IN_INSERTION|an insertion pass cannot show row_view::old_graph"
+  "find_in_the_wrong_graph|-DDYNG_CF_FIND_OLD|an insertion pass cannot show row_view::old_graph"
+  "kept_graph_without_marks|-DDYNG_CF_KEPT_WITHOUT_MARKS|compact_rows has no marks"
+  "find_kept_without_marks|-DDYNG_CF_FIND_KEPT|compact_rows has no marks"
+  "mark_without_marks|-DDYNG_CF_MARKED|no member named .*marked"
+)
+  string(REPLACE "|" ";" _parts "${_case}")
+  list(GET _parts 0 _name)
+  list(GET _parts 1 _define)
+  list(GET _parts 2 _message)
+  add_test(NAME row_access.static_assert.${_name}
+           COMMAND ${CMAKE_CXX_COMPILER} -std=c++17 -fsyntax-only ${_define}
+                   ${_dyng_framework_cf_includes}
+                   ${CMAKE_CURRENT_SOURCE_DIR}/compile_fail/row_access_views.cpp
+  )
+  set_tests_properties(row_access.static_assert.${_name} PROPERTIES LABELS "cpu;row_access")
+  if(NOT _message STREQUAL "")
+    set_tests_properties(
+      row_access.static_assert.${_name} PROPERTIES PASS_REGULAR_EXPRESSION "${_message}"
+    )
+  endif()
+endforeach()
+# Its planted errors: the host test built with one DYNG_MUTATION_ROW_ACCESS_<NAME> each must fail,
+# and the control built the same way without one must pass. The accessor is a header, so no copy of
+# the library is needed. CTests row_access.mutation.<name>, labels cpu;mutation;row_access.
+if(DYNG_MUTATION_TESTS)
+  foreach(
+    _name IN
+    ITEMS control
+          id_keeps_mark
+          find_ignores_view
+          kept_sees_inserted
+          kept_sees_deleted
+          every_view_exists
+          old_sees_inserted
+          new_sees_deleted
+          passes_swapped
+          offset_32
+          length_plus_one
+          no_change_is_marked
+  )
+    set(_exe dyng_row_access_mutant_${_name}_tests)
+    add_executable(${_exe} util/row_access_test.cpp)
+    target_link_libraries(
+      ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+    )
+    target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    target_compile_features(${_exe} PRIVATE cxx_std_17)
+    set(_expect pass)
+    if(NOT _name STREQUAL "control")
+      set(_expect fail)
+      string(TOUPPER "${_name}" _define)
+      target_compile_definitions(${_exe} PRIVATE DYNG_MUTATION_ROW_ACCESS_${_define}=1)
+    endif()
+    dyng_set_warnings(${_exe})
+    dyng_enable_sanitizers(${_exe})
+    add_test(NAME row_access.mutation.${_name}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=row_access.${_name} -P
+                     "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+    )
+    set_tests_properties(
+      row_access.mutation.${_name} PROPERTIES LABELS "cpu;mutation;row_access" ENVIRONMENT
+                                              "${DYNG_TEST_ENVIRONMENT}"
+    )
+  endforeach()
+endif()
+
 # CUDA core (label gpu; each test skips when no device is visible). ci/gpu_local.sh runs them on
 # GPU 1 and under compute-sanitizer memcheck.
 if(DYNG_ENABLE_CUDA)
@@ -1927,6 +2021,34 @@ if(DYNG_ENABLE_CUDA)
   )
   target_compile_definitions(dyng_compact_guard_cuda_tests PRIVATE ${_dyng_algorithm_defines}
                                                                     DYNG_TEST_CUDA=1)
+endif()
+# engine::lean as the cuda_engine option (algorithms/lean_engine_test.cpp): refused on cuda by every
+# algorithm that has the option, before anything changes, and ignored by the host backends. The
+# cases of each algorithm built here, as above; nothing to test in a build without any of the six.
+set(_dyng_engine_option_algorithms sssp mosp cycle_count triad_count label_propagation hyper_sssp)
+set(_dyng_any_engine_option OFF)
+foreach(_dyng_algorithm IN LISTS _dyng_engine_option_algorithms)
+  if(_dyng_algorithm IN_LIST _dyng_algorithms)
+    set(_dyng_any_engine_option ON)
+  endif()
+endforeach()
+if(_dyng_any_engine_option)
+  dyng_add_test(
+    NAME dyng_lean_engine_tests
+    SOURCES algorithms/lean_engine_test.cpp
+    LABELS cpu
+  )
+  target_compile_definitions(dyng_lean_engine_tests PRIVATE ${_dyng_algorithm_defines})
+  if(DYNG_ENABLE_CUDA)
+    dyng_add_test(
+      NAME dyng_lean_engine_cuda_tests
+      SOURCES algorithms/lean_engine_test.cpp
+      LABELS gpu
+      TEST_PREFIX "cuda."
+    )
+    target_compile_definitions(dyng_lean_engine_cuda_tests PRIVATE ${_dyng_algorithm_defines}
+                                                                   DYNG_TEST_CUDA=1)
+  endif()
 endif()
 foreach(_dyng_algorithm IN LISTS _dyng_algorithms)
   set(_suite "algorithms/${_dyng_algorithm}/${_dyng_algorithm}_conformance_test.cpp")

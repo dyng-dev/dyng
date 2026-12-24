@@ -46,10 +46,12 @@
  * | count(ctx, new, frontier&, sign::plus, o) | Step 2 (AG, `count_plus`)   | G_{t+1} |
  * | finalize(ctx, stats&)                     | finish                      | -       |
  * | enact_fused(ctx, new, applied, stats&)    | Tier B: replaces 1b..finish | G_{t+1} |
+ * | enact_lean(ctx, new, applied, stats&)     | lean: replaces 1b..finish   | G_{t+1} |
  *
  * compute() (static_enactor): reset(ctx) -> seed_static(ctx, new, frontier&) (stage `seed`) ->
  * loop until converged (FP) or count(ctx, new, frontier&, sign::plus, o) (AG, stage `count`) ->
- * finalize(ctx, stats&); Tier B: compute_fused(ctx, new, stats&) (stage `enact_fused`).
+ * finalize(ctx, stats&); Tier B: compute_fused(ctx, new, stats&) (stage `enact_fused`); lean:
+ * compute_lean(ctx, new, stats&) (stage `enact_lean`).
  *
  * Policy hooks (no stage): is_converged(ctx, frontier, iteration) (default below),
  * convergence_policy(ctx) -> convergence (default: no cap), select_engine(ctx) -> engine
@@ -64,6 +66,14 @@
  * both a Tier A engine and a fused one must provide fused_available or select_engine
  * (framework/conformance.hpp), because a fused engine is written for one backend (PLAN 4.5.4).
  * The enactor chooses the engine before the commit and records it (context::chosen_engine()).
+ *
+ * enact_lean and compute_lean are optional: a third engine, engine::lean, that stores no derived
+ * rows. It runs only when select_engine returns engine::lean, so a problem with a lean hook must
+ * provide select_engine (framework/conformance.hpp); engine::automatic never resolves to it, so
+ * the problem also needs a Tier A engine or a fused one. Without the hook engine::lean is refused
+ * before the commit (not_supported_error). An aggregate_delta problem still gets its count(-) on
+ * G_t and reads ctx.chosen_engine() == engine::lean there. There is no lean_available: a limit of
+ * a lean engine is thrown by begin_update, before anything changes.
  *
  * Lifecycle members, used by the participant adapter of framework/composition.hpp (no stage; they
  * are the "argument validation, version check, result bookkeeping" of the algorithm's .cpp file,

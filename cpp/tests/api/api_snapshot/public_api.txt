@@ -292,7 +292,7 @@
   template <typename weight_t> constexpr bool dyng::is_unweighted_v = std::is_same_v<weight_t, unweighted>
   template <typename id_t> constexpr id_t dyng::invalid_id() noexcept
   template <typename distance_t> constexpr distance_t dyng::infinite_distance() noexcept
-  enum class dyng::engine : std::uint8_t { automatic, fused, operators }
+  enum class dyng::engine : std::uint8_t { automatic, fused, operators, lean }
   enum class dyng::determinism : std::uint8_t { bitwise, exact_value, tolerance }
   [[nodiscard]] std::string_view dyng::to_string(engine e) noexcept
   [[nodiscard]] std::string_view dyng::to_string(determinism d) noexcept

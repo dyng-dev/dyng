@@ -15,6 +15,7 @@
 #include "algorithms/label_propagation/problem.hpp"
 #include "algorithms/label_propagation/trace.hpp"
 #include "core/budget_counters.hpp"
+#include "core/engine_checks.hpp"
 #include "core/kernel_groups.hpp"
 #include "core/resources_access.hpp"
 #include "core/staging.hpp"
@@ -123,9 +124,15 @@ void expect_result_placement(const label_propagation_state<vertex_t>& st, const 
 /// Throws not_supported_error for options::cuda_engine = engine::operators with
 /// schedule::in_place on CUDA, in compute() and update(): the operators engine runs
 /// schedule::damped only (in_place has no operators twin, PLAN 4.5.4; ADR 0101). compute() itself
-/// is IrLP on every engine.
+/// is IrLP on every engine. Also for engine::lean under both schedules: label_propagation has no
+/// lean engine.
 void expect_cuda_engine(const label_propagation::options& opt, const resources& res,
                         const char* function) {
+  if (res.get_backend() == backend::cuda && opt.cuda_engine == engine::lean) {
+    throw_no_lean_engine(function, "label_propagation",
+                         "engine::automatic or engine::fused, or engine::operators with "
+                         "schedule::damped");
+  }
   if (res.get_backend() == backend::cuda && opt.cuda_engine == engine::operators &&
       opt.update_schedule == label_propagation::schedule::in_place) {
     throw not_supported_error(concat_message(

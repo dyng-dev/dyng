@@ -27,6 +27,7 @@
 #include "algorithms/cycle_count/problem.hpp"
 #include "algorithms/cycle_count/work_queue.hpp"
 #include "core/budget_counters.hpp"
+#include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
@@ -130,8 +131,11 @@ void expect_supported_backend(const resources& res, const char* what) {
 }
 
 /// The CUDA engine of the options (PLAN Section 4.5.4): automatic and fused run the fused kernels;
-/// there is no operators engine yet.
+/// there is no operators and no lean engine yet.
 void expect_cuda_engine(const cycle_count::options& opt, const char* what) {
+  if (opt.cuda_engine == engine::lean) {
+    throw_no_lean_engine(what, "cycle_count", "engine::automatic or engine::fused");
+  }
   if (opt.cuda_engine == engine::operators) {
     throw not_supported_error(concat_message(
         "dyng: ", what,
@@ -174,10 +178,8 @@ void expect_options(const cycle_count::options& opt) {
   DYNG_EXPECTS(opt.mode == cycle_count::cycle_mode::simple, "cycle_count: options.mode ",
                static_cast<int>(opt.mode),
                " is not a cycle_mode (time-window and temporal cycles follow in 0.5)");
-  DYNG_EXPECTS(opt.cuda_engine == engine::automatic || opt.cuda_engine == engine::fused ||
-                   opt.cuda_engine == engine::operators,
-               "cycle_count: options.cuda_engine ", static_cast<int>(opt.cuda_engine),
-               " is not an engine");
+  DYNG_EXPECTS(is_engine(opt.cuda_engine), "cycle_count: options.cuda_engine ",
+               static_cast<int>(opt.cuda_engine), " is not an engine");
   DYNG_EXPECTS(opt.scheduler == cycle_count::cuda_scheduler::work_queue ||
                    opt.scheduler == cycle_count::cuda_scheduler::naive,
                "cycle_count: options.scheduler ", static_cast<int>(opt.scheduler),

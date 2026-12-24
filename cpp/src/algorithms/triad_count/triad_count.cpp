@@ -18,6 +18,7 @@
  */
 #include "algorithms/triad_count/problem.hpp"
 #include "core/budget_counters.hpp"
+#include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
@@ -81,8 +82,11 @@ void expect_backend(const resources& res, const char* what) {
 }
 
 /// The CUDA engine of the options (PLAN Section 4.5.4): automatic and fused run the wedge engine;
-/// there is no operators engine.
+/// there is no operators and no lean engine.
 void expect_cuda_engine(const triad_count::options& opt, const char* what) {
+  if (opt.cuda_engine == engine::lean) {
+    throw_no_lean_engine(what, "triad_count", "engine::automatic or engine::fused");
+  }
   if (opt.cuda_engine == engine::operators) {
     throw not_supported_error(concat_message(
         "dyng: ", what,
@@ -96,9 +100,7 @@ void expect_cuda_engine(const triad_count::options& opt, const char* what) {
 
 /// Throws invalid_argument_error for an engine value outside the enumeration (on every backend).
 void expect_engine_value(const triad_count::options& opt, const char* what) {
-  DYNG_EXPECTS(opt.cuda_engine == engine::automatic || opt.cuda_engine == engine::fused ||
-                   opt.cuda_engine == engine::operators,
-               what, ": options::cuda_engine holds the invalid value ",
+  DYNG_EXPECTS(is_engine(opt.cuda_engine), what, ": options::cuda_engine holds the invalid value ",
                static_cast<int>(opt.cuda_engine));
 }
 

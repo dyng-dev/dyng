@@ -159,7 +159,7 @@ updates them all through **one** commit (`examples/cpp/triad_count_update.cpp`; 
 | Option | Default | Meaning |
 |---|---|---|
 | `kind` | `pattern::h_motif` | what the result counts (fixed at `compute()`; `set_options()` refuses a change) |
-| `cuda_engine` | `engine::automatic` | a tunable: `automatic` and `fused` select the wedge engine; `operators` throws `not_supported_error` on cuda (there is no operators engine); ignored on the host backends |
+| `cuda_engine` | `engine::automatic` | a tunable: `automatic` and `fused` select the wedge engine; `operators` and `lean` throw `not_supported_error` on cuda (there is no operators engine, and no lean engine yet); ignored on the host backends |
 
 | `stats` field | Meaning (every counter is deterministic) |
 |---|---|

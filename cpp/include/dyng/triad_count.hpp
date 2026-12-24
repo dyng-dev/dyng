@@ -130,8 +130,9 @@ struct options {
   pattern kind = pattern::h_motif;  ///< what the result counts; fixed at compute()
 
   /// The CUDA engine: automatic and fused select the wedge engine (ESCHER-GPU's kernels, the Tier
-  /// B engine of docs/developer/framework.md); operators throws not_supported_error (triad_count
-  /// has no operators engine). Ignored on the host backends. A tunable (result::set_options()).
+  /// B engine of docs/developer/framework.md); operators and lean throw not_supported_error in
+  /// compute() and update() (triad_count has no operators engine, and no lean engine yet). Ignored
+  /// on the host backends. A tunable (result::set_options()).
   engine cuda_engine = engine::automatic;
 };
 
@@ -389,7 +390,7 @@ namespace dyng::triad_count {
  *         merge supports is 2^31 - 3), `h` belongs to another backend than `res`, or `h` was
  *         poisoned by a failed apply().
  * @throws not_supported_error    if the backend of `res` is not available for triad_count,
- *         options::cuda_engine is engine::operators on cuda, or `h` has
+ *         options::cuda_engine is engine::operators or engine::lean on cuda, or `h` has
  *         hypergraph_storage::slack_csr (0.4: triad_count reads the escher storage only).
  * @throws capacity_error         if a count exceeds 2^64 - 1 (on every backend).
  * @throws internal_error         if the device engine meets a triad it cannot classify (a library
@@ -437,9 +438,9 @@ template <typename vertex_t, typename weight_t>
  * @throws invalid_argument_error if a batch member or weight is invalid, `h` belongs to another
  *         backend than `res`, or `h` was poisoned (nothing is changed).
  * @throws not_supported_error    if the backend of `res` is not available for triad_count,
- *         options::cuda_engine is engine::operators on cuda, the batch has incidence edits (they
- *         need slack_csr storage), or `h` has hypergraph_storage::slack_csr (0.4: triad_count
- *         reads the escher storage only; nothing is changed).
+ *         options::cuda_engine is engine::operators or engine::lean on cuda, the batch has
+ *         incidence edits (they need slack_csr storage), or `h` has hypergraph_storage::slack_csr
+ *         (0.4: triad_count reads the escher storage only; nothing is changed).
  * @throws internal_error         if a bin would become negative, or the device engine meets a
  *         triad it cannot classify (a library bug; then the hypergraph was updated and `r` is left
  *         unusable).

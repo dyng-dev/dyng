@@ -173,8 +173,9 @@ struct options {
 
   /// The CUDA engine: automatic and fused select the fused kernels (the work queue of the static
   /// count, the per-change searches of the update: the Tier B engine of
-  /// docs/developer/framework.md); operators throws not_supported_error (cycle_count has no
-  /// operators engine in 0.1). Ignored on the host backends. A tunable (result::set_options()).
+  /// docs/developer/framework.md); operators and lean throw not_supported_error in compute() and
+  /// update() (cycle_count has no operators engine in 0.1, and no lean engine yet). Ignored on the
+  /// host backends. A tunable (result::set_options()).
   engine cuda_engine = engine::automatic;
   /// The scheduler of the static count on the cuda backend (ignored elsewhere). A tunable.
   cuda_scheduler scheduler = cuda_scheduler::work_queue;
@@ -426,7 +427,7 @@ namespace dyng::cycle_count {
  *         parallel edges (multi_edges::allow), options::max_length is neither -1 nor >= 2, on cuda
  *         the effective bound exceeds 64, or `g` belongs to another backend than `res`.
  * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or
- *         options::cuda_engine is engine::operators on cuda.
+ *         options::cuda_engine is engine::operators or engine::lean on cuda.
  * @throws capacity_error         if a count exceeds 2^64 - 1 (host backends; on cuda the per-length
  *         device sums wrap at 2^64 as the original's do).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
@@ -481,7 +482,8 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         backend than `res`, or on cuda the effective bound after the batch (with every vertex
  *         the batch names) would exceed 64 (nothing is changed).
  * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or
- *         options::cuda_engine is engine::operators on cuda (nothing is changed).
+ *         options::cuda_engine is engine::operators or engine::lean on cuda (nothing is
+ *         changed).
  * @throws internal_error         if a bucket would become negative (then the graph was updated and
  *         `r` is left unusable).
  * @throws capacity_error         if a count exceeds 2^64 - 1 (host backends, and on cuda the

@@ -101,7 +101,7 @@ std::vector<std::int64_t> dist = dyng::to_vector(gpu, dtree.distances());
 |---|---|---|
 | `delta` | 0 (automatic) | near-far bucket width: max(1, 32 * average weight / average out-degree) of the graph before the batch |
 | `objective` | 0 | the weight column (fixed at compute) |
-| `cuda_engine` | automatic | CUDA engine: `fused` runs the persistent cooperative kernel (`not_supported_error` on a device without cooperative launch), `operators` the multi-kernel operators engine (the same bytes, any device), `automatic` the fused engine where it can and the operators engine otherwise; ignored on the CPU |
+| `cuda_engine` | automatic | CUDA engine: `fused` runs the persistent cooperative kernel (`not_supported_error` on a device without cooperative launch), `operators` the multi-kernel operators engine (the same bytes, any device), `automatic` the fused engine where it can and the operators engine otherwise, `lean` (an engine that stores no derived rows) `not_supported_error`: sssp has none yet; ignored on the CPU |
 | `validate_inputs` | true | O(n) checks of trees adopted with `result::from_arrays()` |
 
 **Python** (`dyng.sssp`; the options are keywords with the C++ field names, and
@@ -175,6 +175,7 @@ checked before the graph or the result is changed, so a refused call leaves both
 | `automatic` (default) | the fused engine | the operators engine (decision O24: the non-cooperative fallback) |
 | `fused` | the fused engine: one persistent cooperative kernel per objective, grid = co-resident blocks of the instantiation (occupancy API), as MOSP-CUDA's `SospWorkspace` sizes it | `not_supported_error`; the message names `engine::operators` and `resources::openmp()` |
 | `operators` | the operators engine | the operators engine |
+| `lean` | `not_supported_error`: sssp has no lean engine yet | `not_supported_error` |
 
 The operators engine runs each phase of the fused kernel as one kernel (pack the old tree, roots,
 pointer-jumping rounds, invalidation, insertion heads, the pull pass, then near-far rounds of push,
@@ -202,7 +203,7 @@ number of short rounds (the local batches) and shrinks where rounds carry much w
 other: `dyng.sssp.compute(g, 0, cuda_engine="operators")`, `tree.set_options(cuda_engine="fused")`
 (it is a tunable, so it can change between updates), `dyng.mosp.compute(g, 0,
 cuda_engine="operators")` for the K updates and the combined solve of mosp, and `--cuda-engine
-automatic|fused|operators` on `dyng sssp` and `dyng mosp`. `Stats.engine_used` (`"fused"` or
+automatic|fused|operators|lean` on `dyng sssp` and `dyng mosp`. `Stats.engine_used` (`"fused"` or
 `"operators"`) reports what ran. The host backends ignore the option.
 
 `stats::engine_used` reports the engine that ran: `fused` on openmp and for the fused CUDA engine

@@ -102,7 +102,7 @@ dyng mosp update  --graph G (--changes DIR | --insert F --delete F) [--init DIR 
 Options (the fields of `dyng.mosp.Options`): `--preferences P1,..,PK` (the preference vector,
 one integer >= 1 per objective, comma-separated as MOSP's `--pref`; default all 1, lcm at most
 2^20), `--num-objectives K` (the first K weight columns; default 0, every column; MOSP's `-k`),
-`--delta`, `--cuda-engine automatic|fused|operators`, `--compute-path-costs` /
+`--delta`, `--cuda-engine automatic|fused|operators|lean`, `--compute-path-costs` /
 `--no-compute-path-costs`, and on `update` `--validate-inputs` / `--no-validate-inputs` (it checks
 the trees read with `--init`). The graph and batch flags are those of `dyng sssp`.
 
@@ -154,7 +154,7 @@ default of `update`; with `--batches` the average weight of the files' edges, as
 `computeAvgEdgeWeight` sums them; `current` is the streaming mode's average of the current graph,
 the default of `compute`; or a number), `--tolerance` (delta), `--max-iterations`,
 `--on-iteration-limit error|report|fallback_recompute`, `--update-schedule in_place|damped` and
-`--cuda-engine automatic|fused|operators`. The backends are `sequential` and `cuda` (no OpenMP
+`--cuda-engine automatic|fused|operators|lean`. The backends are `sequential` and `cuda` (no OpenMP
 backend in 0.4; default: cuda when the active module has it, else sequential).
 
 `compute` reads an undirected edge list `u v w` with float weights (`dyng.io.read_edge_list(...,
@@ -311,7 +311,7 @@ Shortest hyperpaths from the source vertex `--source S` (default 0) of a weighte
 (`dyng.hyper_sssp`; {doc}`../algorithms/hyper_sssp`). Options, the fields of
 `dyng.hyper_sssp.Options` one to one: `--work-budget X` (a multiple of the live line-graph
 entries; `inf` never falls back), `--max-iterations N`, `--on-budget recompute|error`,
-`--cuda-engine automatic|fused|operators` and `--validate-inputs` / `--no-validate-inputs`.
+`--cuda-engine automatic|fused|operators|lean` and `--validate-inputs` / `--no-validate-inputs`.
 The default backend is `sequential` (hyper_sssp has no OpenMP backend in 0.4: `--backend
 openmp` fails with exit status 1 and the library's message); `--backend cuda` needs a CUDA
 plugin wheel.

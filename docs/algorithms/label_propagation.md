@@ -169,7 +169,7 @@ changes the state the next update starts from); `clone()` it to modify it.
 | `max_iterations` | `100000` | the cap of one update's propagation and of `compute()`'s iterations (the original's default) |
 | `on_iteration_limit` | `on_limit::report` | at the cap: `report` (`stats::converged = false`), `error` (`convergence_error`) or `fallback_recompute` (IrLP; `stats::fallback_used`) |
 | `update_schedule` | `schedule::in_place` | `in_place`, the published rule (not bitwise reproducible on cuda), or `damped` (1/2-damped Jacobi, bitwise per backend and build) |
-| `cuda_engine` | `engine::automatic` | `automatic` / `fused` (the original's pipeline, ported verbatim) or `operators` (damped only; ADR 0101) |
+| `cuda_engine` | `engine::automatic` | `automatic` / `fused` (the original's pipeline, ported verbatim) or `operators` (damped only; ADR 0101); `lean` throws `not_supported_error` on cuda (there is no lean engine yet) |
 
 `stats` (one per update) adds to `update_stats` the batch's `apply_summary`, `components` (of G'),
 `sparsified_edges` (the edges of G') and `initial_frontier` (|V_aff| without the seeds and the
