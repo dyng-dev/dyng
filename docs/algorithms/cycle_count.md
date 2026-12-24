@@ -297,8 +297,8 @@ paths; a *pair* is a changed edge and one of its first hops:
 |---|---|
 | every update | 8 bytes per changed edge; 4 bytes per edge of the graph for the marks, if the graph brings none |
 | bound 4 | 16 bytes per pair, for at most 4 Mi pairs at a time |
-| a scan | 2 bits per vertex, 20 bytes per in-neighbour that it collects, 8 bytes per changed edge, 8 bytes per piece of 1,024 entries of a longer row |
-| bound 5 | 32 bytes per pair, for about 4 Mi pairs at a time (the pairs of one change are not divided), 40 bytes per changed edge (64 if the tables are divided), 4 bytes per edge and one offset per vertex for the in-neighbour lists, 8 bytes per slot of the hash tables, at most 16 Mi slots |
+| a scan | 2 bits per vertex, 20 bytes per in-neighbour that it collects, 8 bytes per changed edge, 1 byte per 64 edges of the graph (rows of more than 1,024 entries are scanned in pieces, and this is the room for the list of them), and what the sort needs |
+| bound 5 | 32 bytes per pair, for about 4 Mi pairs at a time (the pairs of one change are not divided), 40 bytes per changed edge (64 if the tables are divided), 4 bytes per edge and one offset per vertex for the in-neighbour lists, 1 byte per 64 edges as for a scan, 8 bytes per slot of the hash tables, at most 16 Mi slots |
 
 ## 5. Complexity and performance notes
 
