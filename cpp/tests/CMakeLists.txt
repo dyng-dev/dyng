@@ -1106,6 +1106,11 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
       "path_not_simple|DYNG_MUTATION_CUDA_LEAN_PATH_NOT_SIMPLE|fail"
       "last_chunk_dropped|DYNG_MUTATION_CUDA_LEAN_LAST_CHUNK_DROPPED|fail"
       "no_marks_after_host_commit|DYNG_MUTATION_CUDA_LEAN_NO_MARKS_AFTER_HOST_COMMIT|fail"
+      "insertion_sees_deleted|DYNG_MUTATION_CUDA_LEAN_INSERTION_SEES_DELETED|fail"
+      "gather_loses_mark|DYNG_MUTATION_CUDA_LEAN_GATHER_LOSES_MARK|fail"
+      "insertions_missing|DYNG_MUTATION_CUDA_LEAN_INSERTIONS_MISSING|fail"
+      "hits_dropped|DYNG_MUTATION_CUDA_LEAN_HITS_DROPPED|fail"
+      "hub_tail_dropped|DYNG_MUTATION_CUDA_LEAN_HUB_TAIL_DROPPED|fail"
   )
   set(_dyng_lean_targets ${_lib} ${_suite})
   foreach(_entry IN LISTS _dyng_lean_mutants)
