@@ -46,8 +46,9 @@
  *
  * **Memory.** 16 bytes per pair of one chunk, 8 bytes per change, and 4 bytes per edge if the graph
  * brings no marks. A scan adds 2 bits per vertex, 20 bytes per hit, 8 bytes per change and 8 bytes
- * per piece of a long row. A bound of 5 needs 32 bytes per pair of one chunk and 48 per change, 4
- * bytes per edge and one offset per vertex for the in-rows, and 8 bytes per slot of the tables.
+ * per piece of a long row. A bound of 5 needs 32 bytes per pair of one chunk, 40 per change and 24
+ * more if the tables are divided, 4 bytes per edge and one offset per vertex for the in-rows, and 8
+ * bytes per slot of the tables.
  *
  * The host waits for the number of hits and for the total of each prefix sum, to know how many
  * launches follow (cycle_count_lean_host_syncs() counts those waits).
