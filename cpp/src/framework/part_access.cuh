@@ -25,14 +25,22 @@
  *
  * A part may do everything with its own memory, also through a remote_view.
  *
+ * **Waiting for another part.** `load()` and `store()` are plain accesses. The compiler may read the
+ * word of `while (flag.load(0) != round) {}` once, in front of the loop, and never again. A word that
+ * another part changes while a kernel waits for it (a header, a flag, a stop word) is written with
+ * `store_now()` and read with `load_now()`, which go to memory every time. They order nothing else:
+ * what must arrive before the word needs a fence in front of it.
+ *
  * **The poison pattern** is the byte 0xA5 in every byte of the entry. Only types of 4 bytes and more
  * are tested for it, because shorter ones hold it by chance. In a checked run the pattern is
- * reserved: an entry whose real value is the pattern counts as poisoned.
+ * reserved: an entry whose real value is the pattern counts as poisoned. The test needs an entry type
+ * without padding; `entry_without_padding` says how a type declares that.
  *
  * **What the checks do not find.** A raw pointer into the memory of another part passes them by. On
- * two cards the hardware stops it if the array is `part_access::own`; on one card it reads whatever
- * is there, and that is a real value once the owner has written it. A copy that was valid once and
- * missed a later change holds a real value too, so no view can tell: only a wrong result shows it.
+ * two cards the hardware stops it if the array is `part_access::own` and the parts lie on different
+ * cards; otherwise it reads whatever is there, and that is a real value once the owner has written
+ * it. A copy that was valid once and missed a later change holds a real value too, so no view can
+ * tell: only a wrong result shows it.
  *
  * The header compiles with nvcc and with a host compiler, so its logic is also tested without a GPU
  * (cpp/tests/framework). `DYNG_MUTATION_PARTS_ACCESS_<NAME>` builds one planted error for the
@@ -105,8 +113,71 @@ template <typename value_t>
 }
 
 /**
+ * @brief Whether every byte of an entry belongs to a member. A checked view compares all bytes with
+ *        the poison, and padding, which nobody writes, would make a written entry look unwritten.
+ *
+ * The language can tell for types without floating-point members. A struct with one, such as
+ * `struct offer { std::uint32_t id; float distance; };`, says it itself, in this namespace:
+ *
+ *     static_assert(sizeof(offer) == sizeof(std::uint32_t) + sizeof(float));
+ *     template <>
+ *     struct entry_without_padding<offer> : std::true_type {};
+ * @tparam value_t Entry type.
+ */
+template <typename value_t>
+struct entry_without_padding
+    : std::bool_constant<std::is_floating_point_v<value_t> ||
+                         std::has_unique_object_representations_v<value_t>> {};
+
+/// Whether a kernel can wait for a word of this type: one load or store of the hardware.
+template <typename value_t>
+inline constexpr bool is_waitable_word =
+    std::is_integral_v<value_t> && (sizeof(value_t) == 4 || sizeof(value_t) == 8);
+
+/**
+ * @brief Read a word that another part or thread may change while the kernel runs, from memory each
+ *        time.
+ * @tparam value_t An integer of 4 or 8 bytes.
+ * @param[in] p The word.
+ * @return Its value.
+ */
+template <typename value_t>
+[[nodiscard]] DYNG_HD inline value_t load_word_now(const value_t* p) {
+  static_assert(is_waitable_word<value_t>,
+                "parts: a kernel waits for an integer of 4 or 8 bytes, which arrives in one piece");
+#if defined(__CUDA_ARCH__)
+  return *static_cast<const volatile value_t*>(p);
+#else
+  return __atomic_load_n(p, __ATOMIC_RELAXED);
+#endif
+}
+
+/**
+ * @brief Write a word that another part or thread may be waiting for. The store happens where it
+ *        stands and is not merged with a later one.
+ * @tparam value_t An integer of 4 or 8 bytes.
+ * @param[out] p     The word.
+ * @param[in]  value The value.
+ */
+template <typename value_t>
+DYNG_HD inline void store_word_now(value_t* p, value_t value) {
+  static_assert(is_waitable_word<value_t>,
+                "parts: a kernel waits for an integer of 4 or 8 bytes, which arrives in one piece");
+#if defined(__CUDA_ARCH__)
+  *static_cast<volatile value_t*>(p) = value;
+#else
+  __atomic_store_n(p, value, __ATOMIC_RELAXED);
+#endif
+}
+
+/**
  * @brief What the kernels of one part count and report. It lies in the private memory of the part;
  *        part_group::counters() and violations() read it. All threads of the part may write at once.
+ *
+ * **Every call is an atomic on one address, also in a release**, and the card does them one after
+ * the other: 65,536 threads that count once take tens of microseconds, more than an exchange. So a
+ * thread adds up what it counts and calls add_entries_read() once, when its kernel ends; a count that
+ * is needed earlier is added at most once per warp and round.
  */
 struct part_report {
   std::uint64_t exchanges;            ///< exchanges with the other parts
@@ -125,7 +196,8 @@ struct part_report {
     operators::atomic_add(&exchanges, 1);
   }
 
-  /// @brief Count entries of the graph that the part read. @param[in] count How many.
+  /// @brief Count entries of the graph that the part read: once per thread, when its kernel ends.
+  /// @param[in] count How many.
   DYNG_HD void add_entries_read(std::uint64_t count) {
     operators::atomic_add(&entries_read, count);
   }
@@ -161,10 +233,11 @@ struct part_report {
 template <typename value_t>
 struct checked_entries {
   static_assert(std::is_trivially_copyable_v<value_t>, "parts: entries are copied as bytes");
-  static_assert(sizeof(value_t) < 4 || std::is_floating_point_v<value_t> ||
-                    std::has_unique_object_representations_v<value_t>,
-                "parts: a checked view compares every byte of an entry with the poison, and "
-                "padding bytes would hide it; give the entry type no padding");
+  static_assert(
+      sizeof(value_t) < 4 || entry_without_padding<value_t>::value,
+      "parts: a checked view compares every byte of an entry with the poison, so the entry "
+      "type must have no padding. If it has none and a floating-point member keeps the "
+      "compiler from knowing, specialize dyng::detail::framework::entry_without_padding");
 
   value_t* data = nullptr;        ///< the first entry
   std::int64_t size = 0;          ///< the number of entries
@@ -201,16 +274,18 @@ struct checked_entries {
    * @return The entry, or the poison pattern if the load was refused or found it.
    */
   [[nodiscard]] DYNG_HD value_t load(bool declared, std::int64_t i) const {
-    if (!admits(declared, i)) {
-      return part_fill_value<value_t>();
-    }
-    const value_t value = data[i];
-#ifndef DYNG_MUTATION_PARTS_ACCESS_POISON_IGNORED
-    if (is_part_poison(value)) {
-      report->add_violation(part_violation_kind::poisoned, array, owner, i);
-    }
-#endif
-    return value;
+    return admits(declared, i) ? expect_written(data[i], i) : part_fill_value<value_t>();
+  }
+
+  /**
+   * @brief load() of a word that the kernel waits for (load_word_now()).
+   * @param[in] declared Whether the array's part_access allows it.
+   * @param[in] i        The index.
+   * @return As load(). The word needs a first value before anyone waits for it.
+   */
+  [[nodiscard]] DYNG_HD value_t load_now(bool declared, std::int64_t i) const {
+    return admits(declared, i) ? expect_written(load_word_now(data + i), i)
+                               : part_fill_value<value_t>();
   }
 
   /**
@@ -223,6 +298,30 @@ struct checked_entries {
     if (admits(declared, i)) {
       data[i] = value;
     }
+  }
+
+  /**
+   * @brief store() of a word that a kernel waits for (store_word_now()).
+   * @param[in] declared Whether the array's part_access allows it.
+   * @param[in] i        The index.
+   * @param[in] value    The word.
+   */
+  DYNG_HD void store_now(bool declared, std::int64_t i, value_t value) const {
+    if (admits(declared, i)) {
+      store_word_now(data + i, value);
+    }
+  }
+
+ private:
+  /// Reports entry i if it still holds the poison, and passes it on. It gets a copy: the entry in
+  /// memory may change meanwhile.
+  DYNG_HD value_t expect_written(value_t value, [[maybe_unused]] std::int64_t i) const {
+#ifndef DYNG_MUTATION_PARTS_ACCESS_POISON_IGNORED
+    if (is_part_poison(value)) {
+      report->add_violation(part_violation_kind::poisoned, array, owner, i);
+    }
+#endif
+    return value;
   }
 };
 
@@ -243,13 +342,24 @@ class remote_view<value_t, false> {
   /// @brief View an array. @param[in] data Its first entry.
   DYNG_HD explicit remote_view(value_t* data) : data_(data) {}
 
-  /// @brief Load an entry. @param[in] i The index. @return The entry.
+  /// @brief Load an entry. Not for a loop that waits for another part: load_now().
+  /// @param[in] i The index. @return The entry.
   [[nodiscard]] DYNG_HD value_t load(std::int64_t i) const {
     return data_[i];
   }
   /// @brief Store an entry. @param[in] i The index. @param[in] value The entry.
   DYNG_HD void store(std::int64_t i, const value_t& value) const {
     data_[i] = value;
+  }
+  /// @brief Load a word that another part changes while the kernel waits, from memory each time.
+  /// @param[in] i The index. @return The word.
+  [[nodiscard]] DYNG_HD value_t load_now(std::int64_t i) const {
+    return load_word_now(data_ + i);
+  }
+  /// @brief Store a word that a kernel of another part waits for. Fences around it are the caller's.
+  /// @param[in] i The index. @param[in] value The word.
+  DYNG_HD void store_now(std::int64_t i, value_t value) const {
+    store_word_now(data_ + i, value);
   }
 
  private:
@@ -271,13 +381,24 @@ class remote_view<value_t, true> {
   DYNG_HD remote_view(const checked_entries<value_t>& entries, bool may_load, bool may_store)
       : entries_(entries), may_load_(may_load), may_store_(may_store) {}
 
-  /// @brief Load an entry. @param[in] i The index. @return The entry, or the poison pattern.
+  /// @brief Load an entry. Not for a loop that waits for another part: load_now().
+  /// @param[in] i The index. @return The entry, or the poison pattern.
   [[nodiscard]] DYNG_HD value_t load(std::int64_t i) const {
     return entries_.load(may_load_, i);
   }
   /// @brief Store an entry. @param[in] i The index. @param[in] value The entry.
   DYNG_HD void store(std::int64_t i, const value_t& value) const {
     entries_.store(may_store_, i, value);
+  }
+  /// @brief Load a word that another part changes while the kernel waits, from memory each time.
+  /// @param[in] i The index. @return The word, or the poison pattern.
+  [[nodiscard]] DYNG_HD value_t load_now(std::int64_t i) const {
+    return entries_.load_now(may_load_, i);
+  }
+  /// @brief Store a word that a kernel of another part waits for. Fences around it are the caller's.
+  /// @param[in] i The index. @param[in] value The word.
+  DYNG_HD void store_now(std::int64_t i, value_t value) const {
+    entries_.store_now(may_store_, i, value);
   }
 
  private:

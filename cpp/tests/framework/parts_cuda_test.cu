@@ -3,9 +3,10 @@
 /**
  * @file parts_cuda_test.cu
  * @brief The parts of a run (framework/parts.hpp) on cards: their streams, blocks and memory, the
- *        poison, the accesses of parts_test.cpp in kernels, the report and the counters, and
- *        persistent kernels of p = 1, 2, 4 and 8 parts that wait for each other. The tests with
- *        parts on two cards skip if only one is visible (parts_support.hpp).
+ *        poison, the accesses of parts_test.cpp in kernels, the report and
+ *        the counters, and kernels that wait: for a word of the host, and those of p = 1, 2, 4 and 8
+ *        parts for each other. The tests with parts on two cards skip if only one is visible
+ *        (parts_support.hpp).
  */
 #include "framework/parts_support.hpp"
 #include "operators/cuda_execution.cuh"
@@ -25,10 +26,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -102,7 +105,7 @@ struct store_all {
   }
 };
 
-/// Counts as the threads of an engine do.
+/// Counts through the report, one call per thread.
 struct count_work {
   framework::part_report* report;
   int to;
@@ -135,12 +138,26 @@ void queue_slow_copy(const dyng::resources& res, const std::uint32_t* from, std:
   DYNG_CUDA_TRY(cudaGetLastError());
 }
 
+/// Waits for a word through a view, and reports the last value that it saw. The loop ends after a
+/// number of loads and does not read the clock: nothing else in it touches memory, so the compiler
+/// could take a plain load out of it.
+template <bool checked>
+__global__ void wait_through_view_kernel(remote_view<std::uint32_t, checked> words,
+                                         std::uint32_t* seen, std::int64_t loads) {
+  words.store_now(1, 1U);  // the kernel runs
+  std::uint32_t value = 0;
+  for (std::int64_t i = 0; i < loads && value == 0; ++i) {
+    value = words.load_now(0);
+  }
+  framework::store_word_now(seen, value);
+}
+
 /// The parts of a rendezvous: every part tells the others the number of the round and waits until
-/// they have told it theirs.
+/// they have told it theirs. Both go through a view, as in an engine.
 struct meet_params {
-  std::uint32_t* told;  ///< [j]: the last round that part j told this part
-  remote_view<std::uint32_t, false> tell[framework::max_parts];  ///< `told` of the others
-  std::uint32_t* met;                                            ///< the last round that ended
+  /// [i]: the words that part i was told; word j: the last round that part j told it.
+  remote_view<std::uint32_t, false> told[framework::max_parts];
+  std::uint32_t* met;  ///< the last round that ended
   framework::part_report* report;
   int me;
   int parts;
@@ -155,7 +172,7 @@ __global__ void meet_kernel(meet_params p) {
     if (grid.thread_rank() == 0) {
       for (int j = 0; j < p.parts; ++j) {
         if (j != p.me) {
-          p.tell[j].store(p.me, round);
+          p.told[j].store_now(p.me, round);
           p.report->add_bytes_to(j, sizeof(round));
         }
       }
@@ -165,16 +182,16 @@ __global__ void meet_kernel(meet_params p) {
       while (!all && waited.read(clock64()) < p.limit) {
         all = true;
         for (int j = 0; j < p.parts; ++j) {
-          all = all && (j == p.me || *static_cast<volatile std::uint32_t*>(p.told + j) >= round);
+          all = all && (j == p.me || p.told[p.me].load_now(j) >= round);
         }
       }
       if (all) {
-        *static_cast<volatile std::uint32_t*>(p.met) = round;
+        framework::store_word_now(p.met, round);
         p.report->add_exchange();
       }
     }
     grid.sync();
-    if (*static_cast<volatile std::uint32_t*>(p.met) != round) {
+    if (framework::load_word_now(p.met) != round) {
       return;  // a part is missing: every thread of the grid sees it here
     }
   }
@@ -196,9 +213,8 @@ std::vector<std::uint32_t> meet(part_group& group, int started, std::uint32_t ro
   group.synchronize();
   for (int part = 0; part < started; ++part) {
     meet_params params{};
-    params.told = told.own(part).data();
     for (int other = 0; other < parts; ++other) {
-      params.tell[other] = told.view<false>(part, other);
+      params.told[other] = told.view<false>(part, other);
     }
     params.met = met.own(part).data();
     params.report = group.report(part);
@@ -569,6 +585,52 @@ TEST(PartsOnCards, AnArrayEndsAfterItsReaders) {
 TEST(PartsOnTwoCards, AnArrayEndsAfterItsReaders) {
   DYNG_NEED_CARDS(2);
   expect_arrays_end_after_their_readers({0, 1});
+}
+
+/// A kernel waits for a word that the host writes only when the kernel has said that it runs. A load
+/// that the compiler took out of the loop would have read the word before, and the kernel would end
+/// with the old value. The words lie in host memory, where a load takes about a microsecond.
+template <bool checked>
+void expect_a_waiting_kernel_sees_the_word() {
+  constexpr std::int64_t loads = 20'000'000;
+  auto group = make_group({0});
+  std::uint32_t* words = nullptr;  // [0]: what the kernel waits for, [1]: it runs, [2]: what it saw
+  DYNG_CUDA_TRY(cudaHostAlloc(&words, 3 * sizeof(std::uint32_t), 0));
+  std::fill_n(words, 3, 0U);
+  framework::checked_entries<std::uint32_t> entries;
+  entries.data = words;
+  entries.size = 2;
+  entries.report = group.report(0);
+  const remote_view<std::uint32_t, checked> view = [&] {
+    if constexpr (checked) {
+      return remote_view<std::uint32_t, true>(entries, true, true);
+    } else {
+      return remote_view<std::uint32_t, false>(words);
+    }
+  }();
+  {
+    const scoped_device guard(group.device(0));
+    wait_through_view_kernel<checked><<<1, 1, 0, native(group.res(0))>>>(view, words + 2, loads);
+    DYNG_CUDA_TRY(cudaGetLastError());
+  }
+  const auto start = std::chrono::steady_clock::now();
+  while (framework::load_word_now(words + 1) == 0 &&
+         std::chrono::steady_clock::now() - start < std::chrono::seconds(20)) {
+    std::this_thread::yield();
+  }
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));  // the kernel is in its loop by now
+  framework::store_word_now(words, 7U);
+  group.synchronize();
+  EXPECT_EQ(framework::load_word_now(words + 1), 1U) << "the kernel did not start in 20 s";
+  EXPECT_EQ(framework::load_word_now(words + 2), 7U) << "the kernel never read the word again";
+  EXPECT_TRUE(group.violations().empty());
+  DYNG_CUDA_TRY(cudaFreeHost(words));
+}
+
+TEST(PartsOnCards, AWaitingKernelSeesTheWordOfTheHost) {
+  DYNG_NEED_CARDS(1);
+  expect_a_waiting_kernel_sees_the_word<false>();
+  expect_a_waiting_kernel_sees_the_word<true>();
 }
 
 TEST(PartsOnCards, KernelsCountPerPart) {

@@ -50,6 +50,22 @@ static_assert(sizeof(framework::ghost_view<std::uint64_t, false>) == sizeof(std:
 static_assert(std::is_trivially_copyable_v<framework::remote_view<std::uint64_t, false>>);
 static_assert(std::is_trivially_copyable_v<framework::remote_view<std::uint64_t, true>>);
 
+// The compiler sees padding between integers. With a float member it cannot tell, and the type says it
+// itself (vertex_label in parts_support.hpp); a type that says nothing is refused.
+struct padded_entry {
+  std::uint32_t id;
+  std::uint64_t value;
+};
+struct silent_entry {
+  std::uint32_t id;
+  float value;
+};
+static_assert(framework::entry_without_padding<double>::value);
+static_assert(framework::entry_without_padding<dyng::test::word_pair>::value);
+static_assert(framework::entry_without_padding<dyng::test::vertex_label>::value);
+static_assert(!framework::entry_without_padding<padded_entry>::value);
+static_assert(!framework::entry_without_padding<silent_entry>::value);
+
 // ------------------------------------------------------------------------------------------------
 // The accessor
 // ------------------------------------------------------------------------------------------------
@@ -180,6 +196,76 @@ TEST(PartAccess, TheUncheckedViewsAreThePlainAccess) {
   view.store(0, 9);
   ghost.store(1, 8);
   EXPECT_EQ(data, (std::vector<std::uint64_t>{9, 8, 0xA5A5A5A5A5A5A5A5ULL, 4}));
+}
+
+TEST(PartAccess, AWordThatSomebodyWaitsForIsCheckedToo) {
+  guarded_words words;
+  words.data[2 + 6] = pattern_word;
+  const framework::remote_view<std::uint32_t, true> reader(words.entries(), true, false);
+  const framework::remote_view<std::uint32_t, true> writer(words.entries(), false, true);
+  EXPECT_EQ(reader.load_now(3), 105U);
+  writer.store_now(3, 8);
+  EXPECT_EQ(reader.load_now(3), 8U);
+  EXPECT_EQ(words.report.violations, 0U);
+  const auto expect_refused = [&](kind what, std::int64_t index) {
+    EXPECT_EQ(words.report.violations, 1U);
+    EXPECT_EQ(words.report.what, what);
+    EXPECT_EQ(words.report.index, index);
+    words.report = {};
+  };
+  const std::vector<std::uint32_t> before = words.data;
+  EXPECT_EQ(writer.load_now(3), pattern_word);
+  expect_refused(kind::not_declared, 3);
+  reader.store_now(4, 7);
+  expect_refused(kind::not_declared, 4);
+  EXPECT_EQ(reader.load_now(10), pattern_word);
+  expect_refused(kind::out_of_range, 10);
+  writer.store_now(-1, 7);
+  expect_refused(kind::out_of_range, -1);
+  EXPECT_EQ(words.data, before) << "a refused store wrote";
+  EXPECT_EQ(reader.load_now(6), pattern_word);
+  expect_refused(kind::poisoned, 6);
+
+  std::vector<std::uint64_t> flags{1, 2};
+  const framework::remote_view<std::uint64_t, false> plain(flags.data());
+  plain.store_now(1, std::uint64_t{1} << 40);
+  EXPECT_EQ(plain.load_now(0), 1U);
+  EXPECT_EQ(plain.load_now(1), std::uint64_t{1} << 40);
+}
+
+/// One host thread waits for the word that another one writes, with and without checks.
+template <bool checked>
+void expect_a_waiting_thread_sees_the_word() {
+  constexpr std::uint32_t rounds = 1000;
+  std::vector<std::uint32_t> flags(2, 0);
+  framework::part_report report{};
+  framework::checked_entries<std::uint32_t> entries;
+  entries.data = flags.data();
+  entries.size = 2;
+  entries.report = &report;
+  const framework::remote_view<std::uint32_t, checked> view = [&] {
+    if constexpr (checked) {
+      return framework::remote_view<std::uint32_t, true>(entries, true, true);
+    } else {
+      return framework::remote_view<std::uint32_t, false>(flags.data());
+    }
+  }();
+  const auto play = [&view](std::int64_t mine, std::int64_t theirs) {
+    for (std::uint32_t round = 1; round <= rounds; ++round) {
+      view.store_now(mine, round);
+      while (view.load_now(theirs) < round) std::this_thread::yield();
+    }
+  };
+  std::thread other([&] { play(1, 0); });
+  play(0, 1);
+  other.join();
+  EXPECT_EQ(flags, (std::vector<std::uint32_t>{rounds, rounds}));
+  EXPECT_EQ(report.violations, 0U);
+}
+
+TEST(PartAccess, AWaitingThreadSeesTheWordOfAnother) {
+  expect_a_waiting_thread_sees_the_word<false>();
+  expect_a_waiting_thread_sees_the_word<true>();
 }
 
 TEST(CycleCount, GoesOnAfterAResetOfTheClock) {

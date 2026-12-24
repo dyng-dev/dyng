@@ -27,6 +27,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace dyng::detail::framework {
@@ -55,6 +56,14 @@ inline void PrintTo(const part_violation& v, std::ostream* out) {  // NOLINT: th
 }
 
 }  // namespace dyng::detail::framework
+
+namespace dyng::test {
+struct vertex_label;
+}  // namespace dyng::test
+
+/// The compiler cannot tell for a float member (part_access.cuh); the size is asserted below.
+template <>
+struct dyng::detail::framework::entry_without_padding<dyng::test::vertex_label> : std::true_type {};
 
 namespace dyng::test {
 
@@ -109,9 +118,16 @@ struct word_pair {
   std::uint32_t value;
 };
 
+/// An entry with a floating-point member, as the exchange of labels sends it.
+struct vertex_label {
+  std::uint32_t id;
+  float label;
+};
+static_assert(sizeof(vertex_label) == sizeof(std::uint32_t) + sizeof(float));
+
 /// The entry types of the tests: below 4 bytes there is no poison.
 using entry_types = ::testing::Types<std::uint8_t, std::uint16_t, std::int32_t, std::uint64_t,
-                                     float, double, word_pair>;
+                                     float, double, word_pair, vertex_label>;
 
 struct entry_type_name {
   template <typename value_t>
