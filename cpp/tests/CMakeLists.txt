@@ -2204,6 +2204,7 @@ endif()
 dyng_add_test(
   NAME dyng_conformance_registry_tests
   SOURCES conformance/registry_test.cpp conformance/engines_agree_test.cpp
+          conformance/parts_agree_test.cpp
   LABELS cpu conformance
 )
 target_compile_definitions(dyng_conformance_registry_tests PRIVATE ${_dyng_algorithm_defines})

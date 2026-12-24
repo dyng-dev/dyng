@@ -3,7 +3,7 @@
 /**
  * @file containers.hpp
  * @brief The container axis of the conformance kit (ADR 0043): container_traits<container_t>, what
- *        the checks C0-C12 need to know about the container an algorithm runs on, so that one
+ *        the checks C0-C14 need to know about the container an algorithm runs on, so that one
  *        typed suite serves graph and hypergraph algorithms alike.
  *
  * container_traits<container_t> provides:

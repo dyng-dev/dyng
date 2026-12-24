@@ -46,6 +46,13 @@ inline void PrintTo(part_violation_kind kind, std::ostream* out) {  // NOLINT: t
   *out << "kind " << static_cast<int>(kind);
 }
 
+/// A violation, the same: "poisoned: words[7], owner part 1, reader part 0, 3 refused accesses".
+inline void PrintTo(const part_violation& v, std::ostream* out) {  // NOLINT: the name gtest needs
+  PrintTo(v.what, out);
+  *out << ": " << v.array << "[" << v.index << "], owner part " << v.owner << ", reader part "
+       << v.reader << ", " << v.count << " refused accesses";
+}
+
 }  // namespace dyng::detail::framework
 
 namespace dyng::test {

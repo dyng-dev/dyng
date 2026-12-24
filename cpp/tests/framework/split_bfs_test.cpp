@@ -328,10 +328,7 @@ std::vector<step_counts> expect_run_is_right(const chain& c, part_group& group,
     EXPECT_EQ(bfs.engine().work().invalidated, state.invalidated);
     expect_words_are_placed(group, bfs, state);
     for (const auto& violation : group.violations()) {
-      ADD_FAILURE() << violation.count << " refused accesses of part " << violation.reader
-                    << ", the first to " << violation.array << "[" << violation.index
-                    << "] of part " << violation.owner << ": "
-                    << ::testing::PrintToString(violation.what);
+      ADD_FAILURE() << ::testing::PrintToString(violation);
     }
     step_counts now;
     now.work = bfs.engine().work();

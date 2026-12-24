@@ -63,6 +63,17 @@
  *     static std::vector<std::int64_t> deterministic_across_backends(const stats&);  // C3: the
  *                                                    // counters the backends agree on (default:
  *                                                    // deterministic() and affected)
+ *     template <typename graph_t>                    // C13, C14: the algorithm on several parts
+ *     struct parts_run {                             // (framework/parts.hpp), for the container
+ *                                                    // types whose engine has them
+ *       parts_run(const std::vector<int>& devices,   // compute(): one part per entry; the engine
+ *                 const part_options&, graph_t g);   // starts its checked kernels if the options
+ *                                                    // say so. g lies on the sequential backend
+ *       void step(const edge_batch_view<V, W>&);     // update()
+ *       snapshot take();                             // the whole result, from all parts
+ *       std::vector<part_violation> violations();    // part_group::violations() and counters()
+ *       std::vector<part_counters> counters();
+ *     };
  *
  * C4 compares engine::fused with engine::operators and with engine::lean, and C8 runs with
  * engine::automatic and, where a backend has them, with engine::operators (on a device without
