@@ -13,6 +13,7 @@ met it.
 | Reader fuzzers | libFuzzer on every file reader, with ASan and UBSan | `cpp/fuzz`, `ci/fuzz.sh`, `.github/workflows/fuzz.yml` | pull requests that touch a reader (60 s per target), weekly (10 minutes per target), on demand |
 | Corpus replay | the seed corpus and every fixed finding, once | CTest `fuzz.replay.<target>` (label `fuzz`), `cpp/tests/io/fuzz_regression_test.cpp` | every test build, so every pull request |
 | Golden mutation checks | each recorded bug, put back, must make its golden suite fail | `parity/mutate.py` | before each minor release, and when a mutation point changes (local: needs the golden corpus and a GPU) |
+| Broken exchanges | a test algorithm on several parts, built with one planted error in the exchange between them, must fail conformance check C13 or C14 | CTests `parts.mutation.<name>` (labels `gpu`, `mutation`, `parts`) | every run of the GPU tests (local: needs a GPU) |
 | Long property runs | the Hypothesis properties with many more, non-derandomized examples | profile `full` of `python/tests/conftest.py`, `.github/workflows/property.yml` | weekly, on demand |
 | The weekly harmonic oracle | label_propagation's labels against `dyng::testing::harmonic_solution` at delta 1e-4 on sequential 50k, both schedules (AD7: mean \|F - F*\| <= 2000 delta, the PCG converged; CI checks delta 1e-6 through the tests) | `ci/oracle_weekly.sh`, `.github/workflows/oracle.yml` | weekly, on demand |
 
@@ -183,6 +184,34 @@ and whenever a mutation point changes: `parity/tests` checks that every textual 
 matches its code exactly once and that every `defines` mutation names a hook that exists. The
 cycle_count mutations are also CTests (`ctest -L mutation`), which run them against the unit and
 randomized suites on every build.
+
+## Broken exchanges
+
+Code on several GPUs breaks in ways that a test can miss: an entry that comes too late, or a value
+that nobody sent and that happens to be right. The CTests `parts.mutation.<name>` build the split BFS
+of the tests (`cpp/tests/framework/split_bfs.cu`) once per error and run conformance checks C13 and
+C14 on it. Each error must be found by failed tests, not by a crash, and the control, built the same
+way without an error, must pass (`cpp/tests/mutation/run_mutant.cmake`).
+
+| Name | Error | Found by |
+|---|---|---|
+| `control` | none | nothing: it passes C13 and C14 |
+| `missing_barrier` | the header of an exchange is sent before all threads wrote their entries | C13 and C14 |
+| `early_clear` | the counts of the inboxes are cleared before all threads read them | C13 and C14 |
+| `lost_entry` | entries beyond the capacity of an inbox are dropped, and nobody says so | C13 and C14 |
+| `first_arc_not_sent` | a part that gets the first arc of a vertex does not get its value | C13 and C14 (`poisoned`) |
+| `undeclared_read` | a value is read from the private memory of its owner and not from the copy | C14 only (`not_declared`). C13 passes with all parts on one card, because the value is right; on two cards the read would end the process, so C13 does not run |
+
+The checked views have planted errors of their own, which need no GPU:
+`parts.mutation.access_declaration_ignored`, `access_range_ignored`, `access_poison_ignored`, and the
+control `access_control` (label `cpu`).
+
+```bash
+ctest --preset dev-cuda -R '^parts.mutation'                         # each error once
+ctest --preset dev-cuda -R '^parts.mutation' --repeat until-fail:20  # after a change of an exchange
+```
+
+{doc}`conformance` says how to add an error, and what the checks cannot find.
 
 ## Long property runs
 

@@ -60,6 +60,11 @@ backends) and, in CUDA builds, `dyng_<name>_conformance_cuda_tests` (labels `gpu
 | C10 | `dyng::update(res, g, batch, r1, r2)` (both result orders) equals each algorithm's update alone on a graph of its own, for every other registered algorithm of the build on the same graph type and backend, under the three semantics (the defaults, `deletions_first = false`, `set()`) with the batches mixed, cancel and grow; a result left out is stale afterwards |
 | C11 | stale results are detected: after a separate `g.apply()`, on another graph with the same edges and version, and on its own graph after the result moved on with a clone (ADR 0006, "Graph identity") |
 | C12 | non-default streams (CUDA): two non-blocking streams, alternated between updates, give the host backends' results |
+| C13 | the algorithm on several parts (CUDA) gives the result of one device, and that of the independent oracle: 1, 2, 4 and 8 parts on one card and, if a second one is visible, 2, 4 and 8 parts that alternate between the two; after `compute()` and after each of three batches, for every preset, the small and medium sizes and every batch mix. The kernels run as in a release: unchecked, without poison. Skipped where the traits have no `parts_run`, which is every algorithm today |
+| C14 | the same runs with checked kernels, once with each poison: no access is refused, and the result holds the same bytes with both. Skipped as C13 |
+| C15 | not in the suite, because it needs a build of its own for each error: an engine with one planted error in the exchange between its parts must fail C13 or C14, and the same build without an error must pass both (CTests `parts.mutation.<name>`, labels `gpu`, `mutation`, `parts`) |
+
+C13 to C15 are described in [Checks of code on several parts](#checks-of-code-on-several-parts).
 
 Randomized checks print their seed; `DYNG_TEST_SEED=<seed> ctest -R <test>` replays one and
 `DYNG_TEST_SEEDS=<n>` widens a campaign. `DYNG_TEST_ALLOCATION_TRACE=1` prints a backtrace of every
@@ -79,7 +84,8 @@ backend (C8). Optional: `compare` (required for `determinism::tolerance`), an in
 (the weight columns of the kit's graphs, default 1; C7 checks `num_weights + 1` columns, C10 uses
 the larger count of a pair; mosp's traits set K = 3), and `host_sync_budget(backend, stats)`, the
 C8 budget of the engine that ran (`stats::engine_used` and its counters; `run_dependent_budget`
-when it depends on counters the stats do not carry, and C8 then checks the problem's own bound).
+when it depends on counters the stats do not carry, and C8 then checks the problem's own bound), and
+`parts_run`, the algorithm on several parts (C13, C14; below).
 
 **Hypergraph algorithms** (0.3, ADR 0043). The checks reach the container through
 `container_traits<container_t>` (`cpp/tests/conformance/containers.hpp`; the hypergraph's in
@@ -99,8 +105,8 @@ static stats update(const resources&, container_t& h,
 ```
 
 The manifest says `container = "hypergraph"` (C0 compares it), and its `graph_requirements` name
-the requirements on `hypergraph_properties` (ADR 0044). The kit then runs the same thirteen checks
-with:
+the requirements on `hypergraph_properties` (ADR 0044). The kit then runs the same fifteen checks
+(C0-C14) with:
 
 - **presets** {`erase_first`, `insert_first`} x {`capacity_policy::escher_gpu()`,
   `mosp_escher()`, the default}, each with `require()`, plus the traits' `extra_properties()`;
@@ -158,6 +164,81 @@ batches name such pairs, and the graph stores both directions. The checks that c
 requested") count each stored direction, as `apply_summary` does. C10 builds the pair's graph
 with both algorithms' requirements, so an algorithm paired with `triangle_delta` is checked on
 undirected graphs too.
+
+## Checks of code on several parts
+
+A part is what one GPU does in a run on several GPUs (`cpp/src/framework/parts.hpp`). Several parts
+can share one card, so C13 and C14 run up to eight parts on a machine with one GPU. No registered
+algorithm runs on parts yet. The checks run on a small one that exists only in the tests, a BFS over
+a split graph (`cpp/tests/framework/split_bfs.hpp`): `dyng_parts_conformance_cuda_tests`. Fakes on
+the host show without a GPU that each check fails for the error that it is there to find
+(`cpp/tests/conformance/parts_agree_test.cpp`, in `dyng_conformance_registry_tests`).
+
+An algorithm joins C13 and C14 when its traits have this member, for each graph type whose engine
+runs on parts:
+
+```cpp
+template <typename graph_t>
+struct parts_run {
+  // compute(). One part per entry of `devices`; equal entries share a card. The engine starts its
+  // checked kernels if options.checked says so. The graph lies on the sequential backend.
+  parts_run(const std::vector<int>& devices, const part_options& options, graph_t g);
+  void step(const edge_batch_view<V, W>& batch);  // update()
+  snapshot take();                                // the whole result, collected from all parts
+  std::vector<part_violation> violations();       // part_group::violations()
+  std::vector<part_counters> counters();          // part_group::counters()
+};
+```
+
+C13 also reads the counters: one set per part, and no part counts bytes that it wrote for itself or
+for a part that does not exist.
+
+With one card the tests compare the placements on that card and pass. With
+`DYNG_TEST_REQUIRE_TWO_GPUS=1` a missing second card is a failure.
+
+**What each check finds.** No single one finds everything:
+
+| Error | C13 | C14 |
+|---|---|---|
+| a value that was never sent to a part | if it changes the result | yes: a checked view finds the poison (`poisoned`), or the results with the two poisons differ |
+| an access through a view to an array that is closed to other parts | not on one card, where the read gives the right value | yes: `not_declared`, with the name of the array |
+| an index outside an array, through a view | if it changes the result | yes: `out_of_range` |
+| a copy that was right once and missed a later change | yes: the result is wrong | no: the copy holds a real value |
+| a raw pointer into the private memory of another part | **only on two cards**: there the kernel ends with `cudaErrorIllegalAddress`. On one card it reads whatever is there, and that is the right value as soon as the owner has written it | the same |
+| an error in the order of an exchange, such as a missing barrier | by luck | by luck. C15 shows with delays that the tests see such an error when it happens |
+
+A failure of C14 names the first refused access of each part, for example `not_declared: words[21],
+owner part 1, reader part 0, 25 refused accesses`. The poison is found only in entries of 4 bytes and
+more; for smaller ones the comparison of the two poisons remains.
+
+**Adding a broken exchange (C15).** Every rule of an exchange that the tests are said to guard gets a
+build without it. `dyng_add_exchange_mutant()` in `cpp/tests/CMakeLists.txt` makes one:
+
+```cmake
+dyng_add_exchange_mutant(
+  NAME lost_entry                             # CTest parts.mutation.lost_entry
+  SOURCES framework/split_bfs.cu              # the engine, compiled again for this error
+  TESTS dyng_parts_kit_objects                # C13 and C14 on this engine, compiled once
+  DEFINE DYNG_MUTATION_PARTS_LOST_ENTRY       # without it: the control, which must pass
+)
+```
+
+1. Put the error into the engine under `#ifdef DYNG_MUTATION_PARTS_<NAME>`, as one line that is
+   missing or different. Nothing else may depend on the macro.
+2. The tests must run to their end and fail. A crash or a hang does not count. So the receiver checks
+   every id before it uses it as an index, and every wait has a time limit. If an error would end the
+   process in one of the checks, `FILTER` names the tests to run.
+3. An error in the order must show every time and not by luck. The function compiles the engine with
+   `DYNG_PARTS_TEST_DELAY=1` for every error and for the control, and the engine then waits at named
+   points: before it writes the last entry of an exchange, and before it reads how many entries came.
+   The first delay is much longer than the second. The thread that sends the header, and the one
+   that clears the counts, does not wait and moves no entry, and neither do the other threads of its
+   warp, which wait for each other without any barrier. The comment at the top of `split_bfs.cu`
+   gives the reasons.
+4. Plant an undeclared read in every engine. C14 cannot see whether an engine obeys
+   `options.checked`; this error, which only the checked kernels refuse, shows it.
+5. Run `ctest --preset dev-cuda -R '^parts.mutation' --repeat until-fail:20`. If an error survives
+   one run, repair the delays or the test.
 
 ## Adding an algorithm
 
