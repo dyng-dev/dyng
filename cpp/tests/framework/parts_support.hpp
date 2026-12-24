@@ -3,14 +3,15 @@
 /**
  * @file parts_support.hpp
  * @brief Shared by the tests of the parts (framework/parts.hpp, part_access.cuh): what a test does
- *        when a card is missing, the names of violations in a failure, the clock of a kernel that
- *        waits, and random accesses through a checked view against a host model, run on the host by
- *        parts_test.cpp and in kernels by parts_cuda_test.cu.
+ *        when a card is missing, the names of violations in a failure, and random accesses through a
+ *        checked view against a host model, run on the host by parts_test.cpp and in kernels by
+ *        parts_cuda_test.cu.
  */
 #pragma once
 
 #include "core/cuda_runtime.hpp"
 #include "framework/parts.hpp"
+#include "support/cycle_count.hpp"
 
 #include <gtest/gtest.h>
 
@@ -78,28 +79,6 @@ inline bool two_gpus_required() {
       GTEST_SKIP() << "needs " << (count) << " card(s), " << visible_cards_ << " visible";    \
     }                                                                                         \
   } while (false)
-
-/// The clock cycles that a kernel has waited. `clock64() - start` is not enough: an illegal memory
-/// access of any process sets the counter of the card back to 0, also for the kernels of others. The
-/// difference is then negative until the counter has passed `start` again, which can take minutes.
-/// This count goes on after such a step.
-class cycle_count {
- public:
-  /// @param[in] now The clock when the wait starts.
-  DYNG_HD explicit cycle_count(long long now) : last_(now) {}
-  /// @param[in] now The clock. @return The cycles since the start, without steps back.
-  DYNG_HD long long read(long long now) {
-    if (now > last_) {
-      cycles_ += now - last_;
-    }
-    last_ = now;
-    return cycles_;
-  }
-
- private:
-  long long last_;
-  long long cycles_ = 0;
-};
 
 /// Placements with every part on card 0.
 inline std::vector<std::vector<int>> one_card_placements() {

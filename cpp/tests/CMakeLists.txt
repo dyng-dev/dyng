@@ -1953,7 +1953,8 @@ if(DYNG_ENABLE_CUDA)
   # A kernel that reads the private memory of a part on another card must end in an illegal address.
   # The error is final for the process, so this is a program of its own; and it is not one of the
   # executables that dyng_add_test lists for memcheck, which would report the access. It runs alone:
-  # the error also sets clock64() back to 0 in the kernels of all other processes on that card.
+  # the error can also set clock64() back to 0 in the kernels of all processes on the card whose
+  # kernel made the access. That it runs alone holds for one ctest only, not for other programs.
   add_executable(dyng_parts_private_memory framework/parts_private_memory.cu)
   target_link_libraries(
     dyng_parts_private_memory PRIVATE dyng::dyng dyng_test_support GTest::gtest
