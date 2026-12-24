@@ -1939,15 +1939,17 @@ if(DYNG_ENABLE_CUDA)
   target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_parts_cuda_tests)
   # A small algorithm on parts, a BFS over a split graph that exists only here, against dynamic_bfs
-  # on one device and a BFS of the test.
-  dyng_add_test(
-    NAME dyng_split_bfs_cuda_tests
-    SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
-    LABELS gpu parts
-    TEST_PREFIX cuda.
-  )
-  target_include_directories(dyng_split_bfs_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
-  dyng_set_cuda_options(dyng_split_bfs_cuda_tests)
+  # on one device and a BFS of the test. The conformance kit runs it too, further below.
+  if(TARGET dyng_dynamic_bfs)
+    dyng_add_test(
+      NAME dyng_split_bfs_cuda_tests
+      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
+      LABELS gpu parts
+      TEST_PREFIX cuda.
+    )
+    target_include_directories(dyng_split_bfs_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    dyng_set_cuda_options(dyng_split_bfs_cuda_tests)
+  endif()
   # A kernel that reads the private memory of a part on another card must end in an illegal address.
   # The error is final for the process, so this is a program of its own; and it is not one of the
   # executables that dyng_add_test lists for memcheck, which would report the access. It runs alone:
@@ -2264,6 +2266,29 @@ if(DYNG_MUTATION_TESTS)
     conformance.mutation.frontier_requested_ids
     PROPERTIES LABELS "cpu;mutation;conformance;hypergraph" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
   )
+endif()
+
+# The kit's checks of code on several parts: C13 and C14 on the split BFS (framework/split_bfs.hpp).
+if(DYNG_ENABLE_CUDA AND TARGET dyng_dynamic_bfs)
+  add_library(dyng_parts_kit_objects OBJECT conformance/parts_kit_test.cpp)
+  target_link_libraries(
+    dyng_parts_kit_objects PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock
+  )
+  target_compile_features(dyng_parts_kit_objects PRIVATE cxx_std_17)
+  target_compile_definitions(dyng_parts_kit_objects PRIVATE DYNG_ALGORITHM_DYNAMIC_BFS=1
+                                                            DYNG_TEST_CUDA=1)
+  target_include_directories(dyng_parts_kit_objects PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_warnings(dyng_parts_kit_objects)
+  dyng_enable_sanitizers(dyng_parts_kit_objects)
+  dyng_set_cuda_options(dyng_parts_kit_objects)
+  dyng_add_test(
+    NAME dyng_parts_conformance_cuda_tests
+    SOURCES framework/split_bfs.cu $<TARGET_OBJECTS:dyng_parts_kit_objects>
+    LABELS gpu conformance parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_conformance_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_conformance_cuda_tests)
 endif()
 
 # The scaffold check (PLAN Section 4.8): scripts/new_algorithm.py generates a throwaway algorithm of
