@@ -2339,8 +2339,10 @@ function(dyng_add_exchange_mutant)
                    -DNAME=parts.${arg_NAME} "-DFILTER=${arg_FILTER}" -P
                    "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_mutant.cmake"
   )
+  # The limit is for a build that hangs: it does not count as found, and its test fails. The control
+  # takes half a minute on a free card and four on one that several other programs use.
   set_tests_properties(
-    parts.mutation.${arg_NAME} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 300 ENVIRONMENT
+    parts.mutation.${arg_NAME} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 600 ENVIRONMENT
                                           "${DYNG_TEST_ENVIRONMENT}"
   )
 endfunction()

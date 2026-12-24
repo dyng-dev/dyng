@@ -102,8 +102,8 @@ echo "ci/two_gpu.sh: GPU ${indices[first]} (${uuids[first]}) and GPU ${indices[s
 log="$(mktemp "${TMPDIR:-/tmp}/dyng-two-gpu.XXXXXX")"
 trap 'rm -f "${log}"' EXIT
 status=0
-# A label is one regular expression, and a test needs both. A test that hangs ends after five
-# minutes, which none of them needs.
+# A label is one regular expression, and a test needs both. The limit is for a test that hangs; the
+# broken exchanges have a longer one of their own.
 CUDA_VISIBLE_DEVICES="${uuids[first]},${uuids[second]}" DYNG_TEST_REQUIRE_TWO_GPUS=1 \
   ctest --test-dir "${build_dir}" --no-tests=error --output-on-failure --timeout 300 -j 8 \
   -L '^gpu$' -L '^parts$' 2>&1 | tee "${log}" || status=$?
