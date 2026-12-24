@@ -27,10 +27,6 @@ string(REGEX MATCH "\\[==========\\] [0-9]+ tests? from [0-9]+ test suites? ran"
 if(NOT summary)
   message(FATAL_ERROR "mutation ${NAME}: the suite did not run to its end (exit ${rc})\n${out}\n${err}")
 endif()
-# A suite of which no test ran, because a filter matches nothing, shows nothing either way.
-if(summary MATCHES " 0 tests ")
-  message(FATAL_ERROR "mutation ${NAME}: no test ran (filter '${FILTER}')\n${out}")
-endif()
 string(REGEX MATCHALL "\\[  FAILED  \\] [A-Za-z0-9_/.]+" failed "${out}")
 list(LENGTH failed num_failed)
 if(EXPECT STREQUAL "fail")

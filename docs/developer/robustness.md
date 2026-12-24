@@ -191,7 +191,8 @@ Code on several GPUs breaks in ways that a test can miss: an entry that comes to
 that nobody sent and that happens to be right. The CTests `parts.mutation.<name>` build the split BFS
 of the tests (`cpp/tests/framework/split_bfs.cu`) once per error and run conformance checks C13 and
 C14 on it. Each error must be found by failed tests, not by a crash, and the control, built the same
-way without an error, must pass (`cpp/tests/mutation/run_mutant.cmake`).
+way without an error, must pass (`cpp/tests/mutation/run_exchange_mutant.cmake`, which also refuses a
+run without any test).
 
 | Name | Error | Found by |
 |---|---|---|

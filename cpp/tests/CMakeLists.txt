@@ -2300,8 +2300,8 @@ endif()
 # C15 of the conformance kit: builds an engine that runs on parts with one planted error of its
 # exchange, links it with C13 and C14 and adds the CTest parts.mutation.<name> (labels gpu, mutation,
 # parts), which passes if the tests ran to their end and one of them failed. A crash or a hang does not
-# count (mutation/run_mutant.cmake). Without DEFINE it is the control, the same build without an error,
-# and all tests must pass.
+# count (mutation/run_exchange_mutant.cmake). Without DEFINE it is the control, the same build without
+# an error, and all tests must pass.
 #
 #   SOURCES  the files of the engine with the errors in it, compiled again for each error
 #   TESTS    an object library with C13 and C14 on this engine, compiled once for all of them
@@ -2356,7 +2356,7 @@ function(dyng_add_exchange_mutant)
     add_test(NAME parts.mutation.${_test}
              COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
                      -DNAME=parts.${_test} "-DFILTER=${arg_FILTER}" -P
-                     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_mutant.cmake"
+                     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_exchange_mutant.cmake"
     )
     # The limit is for a build that hangs: it does not count as found, and its test fails.
     set_tests_properties(

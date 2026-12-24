@@ -243,7 +243,8 @@ dyng_add_exchange_mutant(
 ```
 
 The control runs every test to its end, where an error stops at the first difference, so it takes the
-longest. `SHARDS <n>` divides the tests of a control into `n` CTests that run side by side.
+longest. `SHARDS <n>` divides the tests of a control into `n` CTests that run side by side. A CTest
+that gets no test fails.
 
 1. Put the error into the engine under `#ifdef DYNG_MUTATION_PARTS_<NAME>`, as one line that is
    missing or different. Nothing else may depend on the macro.
