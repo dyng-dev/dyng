@@ -528,6 +528,8 @@ TEST_F(CycleCountLean, HubsAndEmptyRows) {
     const std::vector<cc_edge> list(edges.begin(), edges.end());
     graph_u32 gs = cc_graph<graph_u32>(seq_, n, list);
     cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
+    graph_u32 gf = cc_graph<graph_u32>(cuda_, n, list);
+    cycle_count::result rf = cycle_count::compute(cuda_, gf, with(engine::fused, k));
     std::vector<graph_u32> graphs;
     std::vector<cycle_count::result> results;
     for (const lean_way& way : every_way()) {
@@ -550,6 +552,8 @@ TEST_F(CycleCountLean, HubsAndEmptyRows) {
       const batch_u b = cc_batch<unweighted>(deletions, insertions);
       const cycle_count::stats q = cycle_count::update(seq_, gs, b.view(), rs);
       EXPECT_GT(q.cycles_added + q.cycles_removed, 0U);
+      (void)cycle_count::update(cuda_, gf, b.view(), rf);
+      EXPECT_EQ(cc_counts(rf), cc_counts(rs));
       for (std::size_t i = 0; i < graphs.size(); ++i) {
         const lean_way& way = every_way()[i];
         SCOPED_TRACE(way.name);
@@ -566,7 +570,7 @@ TEST_F(CycleCountLean, HubsAndEmptyRows) {
   }
 }
 
-TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdate) {
+TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheOtherEngines) {
   for (const std::uint64_t seed : test_seeds(31415, 9)) {
     std::mt19937_64 rng(seed);
     SCOPED_TRACE(seed_trace(seed));
@@ -579,6 +583,8 @@ TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdat
     SCOPED_TRACE(::testing::Message() << "k=" << k);
     graph_u32 gs = cc_graph<graph_u32>(seq_, spec.vertex_count, edges);
     cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
+    graph_u32 gf = cc_graph<graph_u32>(cuda_, spec.vertex_count, edges);
+    cycle_count::result rf = cycle_count::compute(cuda_, gf, with(engine::fused, k));
     std::vector<graph_u32> graphs;
     std::vector<cycle_count::result> results;
     for (const lean_way& way : every_way()) {
@@ -592,10 +598,16 @@ TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdat
       params.num_insertions = 100;
       params.seed = rng();
       const auto b = legacy::cycle_enum_batch(gs.to_csr(seq_).view(), params);
-      (void)cycle_count::update(seq_, gs, b.view(), rs);
+      const cycle_count::stats q = cycle_count::update(seq_, gs, b.view(), rs);
+      (void)cycle_count::update(cuda_, gf, b.view(), rf);
+      SCOPED_TRACE(::testing::Message() << "step " << step);
+      EXPECT_EQ(cc_counts(rf), cc_counts(rs));
       for (std::size_t i = 0; i < graphs.size(); ++i) {
-        (void)cycle_count::update(cuda_, graphs[i], b.view(), results[i]);
-        EXPECT_EQ(cc_counts(results[i]), cc_counts(rs)) << every_way()[i].name << " step " << step;
+        SCOPED_TRACE(every_way()[i].name);
+        const cycle_count::stats s = cycle_count::update(cuda_, graphs[i], b.view(), results[i]);
+        EXPECT_EQ(cc_counts(results[i]), cc_counts(rs));
+        EXPECT_EQ(s.cycles_added, q.cycles_added);
+        EXPECT_EQ(s.cycles_removed, q.cycles_removed);
         EXPECT_EQ(counters_of(results[i]).path, expected_path(every_way()[i], k));
       }
     }
