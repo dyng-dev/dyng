@@ -2295,7 +2295,7 @@ if(DYNG_ENABLE_CUDA AND TARGET dyng_dynamic_bfs)
 endif()
 
 # dyng_add_exchange_mutant(NAME <name> SOURCES <files...> TESTS <object library>
-#                          [DEFINE <macro>] [FILTER <filter>])
+#                          [DEFINE <macro>] [FILTER <filter>] [SHARDS <n>])
 #
 # C15 of the conformance kit: builds an engine that runs on parts with one planted error of its
 # exchange, links it with C13 and C14 and adds the CTest parts.mutation.<name> (labels gpu, mutation,
@@ -2307,6 +2307,9 @@ endif()
 #   TESTS    an object library with C13 and C14 on this engine, compiled once for all of them
 #   DEFINE   the macro of the error, DYNG_MUTATION_PARTS_<NAME>
 #   FILTER   a GoogleTest filter: the tests that can find the error, if not all of them can run
+#   SHARDS   for a control: its tests as <n> CTests parts.mutation.<name>_<i>of<n>, which can run side by
+#            side. GoogleTest deals the tests out, so none is lost, and a CTest that gets none fails.
+#            (An error is found by one failed test of the whole suite, so its suite is not divided.)
 #
 # Every build, the control too, compiles SOURCES with DYNG_PARTS_TEST_DELAY=1. The engine then waits
 # at the points where an error in the order of an exchange would otherwise show by luck only, and
@@ -2314,9 +2317,12 @@ endif()
 # docs/developer/conformance.md says what the engine has to do for this. The executables are not in
 # gpu_test_executables.txt: they are wrong on purpose.
 function(dyng_add_exchange_mutant)
-  cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;TESTS;DEFINE;FILTER" "SOURCES")
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;TESTS;DEFINE;FILTER;SHARDS" "SOURCES")
   if(NOT arg_NAME OR NOT arg_SOURCES OR NOT arg_TESTS)
     message(FATAL_ERROR "dyng_add_exchange_mutant: NAME, SOURCES and TESTS are required")
+  endif()
+  if(arg_SHARDS AND arg_DEFINE)
+    message(FATAL_ERROR "dyng_add_exchange_mutant: SHARDS is for a control, not for an error")
   endif()
   set(_exe dyng_parts_exchange_mutant_${arg_NAME}_tests)
   add_executable(${_exe} ${arg_SOURCES} $<TARGET_OBJECTS:${arg_TESTS}>)
@@ -2335,21 +2341,34 @@ function(dyng_add_exchange_mutant)
   dyng_enable_sanitizers(${_exe})
   dyng_set_cuda_options(${_exe})
   dyng_mutant_cuda_architectures(${_exe})
-  add_test(NAME parts.mutation.${arg_NAME}
-           COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
-                   -DNAME=parts.${arg_NAME} "-DFILTER=${arg_FILTER}" -P
-                   "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_mutant.cmake"
-  )
-  # The limit is for a build that hangs: it does not count as found, and its test fails. The control
-  # takes half a minute on a free card and four on one that several other programs use.
-  set_tests_properties(
-    parts.mutation.${arg_NAME} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 600 ENVIRONMENT
-                                          "${DYNG_TEST_ENVIRONMENT}"
-  )
+  if(NOT arg_SHARDS)
+    set(arg_SHARDS 1)
+  endif()
+  math(EXPR _last "${arg_SHARDS} - 1")
+  foreach(_shard RANGE ${_last})
+    set(_test ${arg_NAME})
+    set(_environment ${DYNG_TEST_ENVIRONMENT})
+    if(arg_SHARDS GREATER 1)
+      math(EXPR _number "${_shard} + 1")
+      string(APPEND _test "_${_number}of${arg_SHARDS}")
+      list(APPEND _environment GTEST_TOTAL_SHARDS=${arg_SHARDS} GTEST_SHARD_INDEX=${_shard})
+    endif()
+    add_test(NAME parts.mutation.${_test}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=parts.${_test} "-DFILTER=${arg_FILTER}" -P
+                     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_mutant.cmake"
+    )
+    # The limit is for a build that hangs: it does not count as found, and its test fails.
+    set_tests_properties(
+      parts.mutation.${_test} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 300 ENVIRONMENT
+                                         "${_environment}"
+    )
+  endforeach()
 endfunction()
 if(DYNG_MUTATION_TESTS AND TARGET dyng_parts_kit_objects)
   set(_dyng_split_bfs_mutant SOURCES framework/split_bfs.cu TESTS dyng_parts_kit_objects)
-  dyng_add_exchange_mutant(NAME control ${_dyng_split_bfs_mutant})
+  # C13 and C14 for two graph types: the control runs all four to their end.
+  dyng_add_exchange_mutant(NAME control ${_dyng_split_bfs_mutant} SHARDS 4)
   foreach(_name IN ITEMS missing_barrier early_clear lost_entry first_arc_not_sent)
     string(TOUPPER "${_name}" _define)
     dyng_add_exchange_mutant(
