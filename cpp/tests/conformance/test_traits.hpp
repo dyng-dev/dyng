@@ -69,7 +69,10 @@
  *       parts_run(const std::vector<int>& devices,   // compute(): one part per entry; the engine
  *                 const part_options&, graph_t g);   // starts its checked kernels if the options
  *                                                    // say so. g lies on the sequential backend
- *       void step(const edge_batch_view<V, W>&);     // update()
+ *       void step(const edge_batch_view<V, W>&);     // update(); for a hypergraph algorithm the
+ *                                                    // batch is a hyperedge_batch_view
+ *       void poison_scratch();                       // part_group::poison_scratch(): C14 calls it
+ *                                                    // before every batch
  *       snapshot take();                             // the whole result, from all parts
  *       std::vector<part_violation> violations();    // part_group::violations() and counters()
  *       std::vector<part_counters> counters();

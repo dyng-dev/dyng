@@ -26,7 +26,7 @@
  * | C11 | stale results are detected (a separate g.apply(), a result of another graph) |
  * | C12 | stream ordering on non-default streams (CUDA) |
  * | C13 | the algorithm on 1, 2, 4 and 8 parts, on one card and on two, gives the result of one device after every batch (CUDA; algorithms whose traits have parts_run) |
- * | C14 | the parts read nothing that they did not declare, that lies outside an array or that nobody sent, and the result is the same whatever new memory holds (the same algorithms) |
+ * | C14 | the parts read nothing that they did not declare, that lies outside an array or that nobody sent, and the result is the same whatever new memory holds, at the algorithm's level (the same algorithms) |
  *
  * C15 is not in the suite: it builds an engine once per planted error of an exchange and wants C13 or
  * C14 to fail (dyng_add_exchange_mutant, cpp/tests/CMakeLists.txt).
@@ -807,6 +807,9 @@ bool run_on_parts(const recorded_chain<case_t>& c, const std::vector<int>& devic
     for (std::size_t step = 0; step < c.results.size(); ++step) {
       if (step > 0) {
         after = "batch " + std::to_string(step - 1);
+        if (options.poison != detail::framework::part_poison::off) {
+          run.poison_scratch();  // or the scratch of the last batch would pass for sent values
+        }
         run.step(ct::batch_of(c.batches[step - 1]).view());
       }
       const ::testing::AssertionResult answer = right(run, step);
@@ -880,10 +883,32 @@ bool parts_agree(const std::vector<std::vector<int>>& placements) {
   return compared;
 }
 
+/// Two results of the same run with other bytes in memory that nobody wrote. An algorithm that promises
+/// the same bits, or the same values, must give them. One that promises a tolerance may differ from run
+/// to run by itself, so its results only have to agree within it.
+template <typename traits_t>
+::testing::AssertionResult same_with_both_poisons(const typename traits_t::snapshot& with_pattern,
+                                                  const typename traits_t::snapshot& with_zeros) {
+  if constexpr (traits_t::level == determinism::tolerance) {
+    if (auto equal = same<traits_t>(with_pattern, with_zeros); !equal) {
+      return equal << "\n(expected: the result with the pattern; the results with the two poisons "
+                      "differ by more than the algorithm's tolerance)";
+    }
+  } else if (!(with_pattern == with_zeros)) {
+    return ::testing::AssertionFailure()
+           << "the result depends on memory that nobody wrote\n  with the pattern "
+           << ::testing::PrintToString(with_pattern) << "\n  with zeros "
+           << ::testing::PrintToString(with_zeros);
+  }
+  return ::testing::AssertionSuccess();
+}
+
 /**
- * C14: the same runs with checked kernels, once with each poison. No access is refused, and the
- * result holds the same bytes with both poisons: one that differs depends on memory that nobody
- * wrote. Returns whether something was compared; stops at the first failure.
+ * C14: the same runs with checked kernels, once with each poison, which also fills the scratch memory
+ * of the parts again before every batch. No access is refused, neither in a batch nor when the result
+ * is collected, and the results with the two poisons are the same (same_with_both_poisons()): one that
+ * differs depends on memory that nobody wrote. Returns whether something was compared; stops at the
+ * first failure.
  */
 template <typename case_t>
 bool no_undeclared_reads(const std::vector<std::vector<int>>& placements) {
@@ -902,20 +927,18 @@ bool no_undeclared_reads(const std::vector<std::vector<int>>& placements) {
           options.poison = poison;
           options.checked = true;
           const auto right = [&](auto& run, std::size_t step) {
+            // First the result, then the violations: take() may run checked kernels too, and after
+            // the last batch nobody would ask again.
+            typename traits::snapshot mine = run.take();
             if (const auto refused = run.violations(); !refused.empty()) {
               return ::testing::AssertionFailure() << "the first refused access of each part: "
                                                    << ::testing::PrintToString(refused);
             }
-            typename traits::snapshot mine = run.take();
             if (poison == part_poison::pattern) {
               with_pattern.push_back(std::move(mine));
-            } else if (!(with_pattern[step] == mine)) {
-              return ::testing::AssertionFailure()
-                     << "the result depends on memory that nobody wrote\n  with the pattern "
-                     << ::testing::PrintToString(with_pattern[step]) << "\n  with zeros "
-                     << ::testing::PrintToString(mine);
+              return ::testing::AssertionSuccess();
             }
-            return ::testing::AssertionSuccess();
+            return same_with_both_poisons<traits>(with_pattern[step], mine);
           };
           if (!run_on_parts(c, devices, options, right)) {
             return false;

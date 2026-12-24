@@ -10,9 +10,12 @@
  *        the same checks on cards (parts_kit_test.cpp).
  */
 #include "conformance/conformance.hpp"
+#include "core/resources_access.hpp"
 #include "framework/fake_problems.hpp"
 #include "framework/parts.hpp"
 #include "framework/parts_support.hpp"
+#include "framework/scratch_buffer.hpp"
+#include "framework/workspace.hpp"
 
 #include <dyng/core/error.hpp>
 #include <dyng/core/registry.hpp>
@@ -24,6 +27,7 @@
 #include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 #include <utility>
@@ -44,8 +48,19 @@ enum class fault {
   everywhere,          ///< one device and the parts have the same wrong result
   with_zeros,          ///< a wrong result where new memory holds zeros
   undeclared_read,     ///< one read that was not declared, and a right result
-  counts_for_itself,   ///< a part counts bytes that it wrote for itself
-  throws               ///< the second batch throws, as a part that waited too long does
+  read_in_last_take,   ///< the same, when the result is collected after the last batch
+  old_scratch,  ///< from the second batch on the result uses a value that nobody sent, and the
+                ///< scratch memory still holds the one of the batch before
+  counts_for_itself,  ///< a part counts bytes that it wrote for itself
+  throws              ///< the second batch throws, as a part that waited too long does
+};
+
+/// Scratch that a run keeps for the next one.
+struct kept_copies final : dyng::detail::pooled_workspace {
+  dyng::detail::scratch_buffer<std::int32_t> values;
+  [[nodiscard]] std::size_t bytes() const noexcept override {
+    return values.bytes();
+  }
 };
 
 /// The fake on one device.
@@ -125,9 +140,27 @@ struct levels_on_parts : levels_traits<what> {
       if (what == fault::counts_for_itself) {
         group_.report(0)->add_bytes_to(0, 8);
       }
+      if (what == fault::old_scratch) {
+        const dyng::resources& res = group_.res(0);
+        auto lease = dyng::detail::resources_access::workspaces(res).acquire<kept_copies>(res);
+        std::int32_t* const copies = lease->values.reserve(res, 4);
+        if (batches_ == 1) {
+          copies[0] = 0;  // the value that part 0 needs arrives, and never again
+        }
+        offset_ = copies[0];
+      }
+    }
+    void poison_scratch() {
+      group_.poison_scratch();
     }
     snapshot take() {
+      ++takes_;
+      if (what == fault::read_in_last_take && takes_ == 4 && group_.num_parts() > 1 &&
+          group_.options().checked) {
+        (void)words_.template view<true>(1, 0).load(5);
+      }
       snapshot out = result_.level;
+      out[2] += offset_;
       const bool wrong =
           what == fault::everywhere ||
           (what == fault::with_four_parts && group_.num_parts() == 4) ||
@@ -149,6 +182,41 @@ struct levels_on_parts : levels_traits<what> {
     graph_t graph_;
     fakes::levels_result result_;
     int batches_ = 0;
+    int takes_ = 0;
+    std::int32_t offset_ = 0;
+  };
+};
+
+/// A correct algorithm whose level is `tolerance`: a run on parts may miss the result of one device by
+/// 1, and two runs may differ. With `error` 2 it is wrong with zeros.
+template <int error>
+struct tolerant_on_parts : levels_on_parts<fault::none> {
+  using snapshot = levels_on_parts<fault::none>::snapshot;
+  static constexpr dyng::determinism level = dyng::determinism::tolerance;
+
+  static ::testing::AssertionResult compare(const snapshot& a, const snapshot& b) {
+    for (std::size_t v = 0; v < a.size(); ++v) {
+      if (a.size() != b.size() || a[v] - b[v] > 1 || b[v] - a[v] > 1) {
+        return ::testing::AssertionFailure() << "vertex " << v << " is off by more than 1";
+      }
+    }
+    return ::testing::AssertionSuccess();
+  }
+
+  template <typename graph_t>
+  class parts_run : public levels_on_parts<fault::none>::template parts_run<graph_t> {
+   public:
+    parts_run(const std::vector<int>& devices, const fw::part_options& options, graph_t g)
+        : levels_on_parts<fault::none>::template parts_run<graph_t>(devices, options, std::move(g)),
+          off_(options.poison == fw::part_poison::zero ? error : 0) {}
+    snapshot take() {
+      snapshot out = levels_on_parts<fault::none>::template parts_run<graph_t>::take();
+      out[1] += off_;
+      return out;
+    }
+
+   private:
+    int off_;
   };
 };
 
@@ -208,6 +276,28 @@ TEST(ConformanceKitParts, C14FindsAnErrorWithZerosOnly) {
   EXPECT_NONFATAL_FAILURE((void)c14<fault::with_zeros>(),
                           "the result depends on memory that nobody wrote");
   EXPECT_TRUE(c13<fault::with_zeros>()) << "C13 runs without poison";
+}
+
+// An algorithm that promises a tolerance may give other bits in every run. That is no error, and the
+// message must not send its author after a read that does not exist.
+TEST(ConformanceKitParts, C14ComparesAtTheLevelOfTheAlgorithm) {
+  using within = levels_case<tolerant_on_parts<1>>;
+  EXPECT_TRUE(kit::parts_agree<within>(dyng::test::one_card_placements()));
+  EXPECT_TRUE(kit::no_undeclared_reads<within>(dyng::test::one_card_placements()));
+  using beyond = levels_case<tolerant_on_parts<2>>;
+  EXPECT_NONFATAL_FAILURE((void)kit::no_undeclared_reads<beyond>(dyng::test::one_card_placements()),
+                          "differ by more than the algorithm's tolerance");
+}
+
+TEST(ConformanceKitParts, C14FindsAValueThatOnlyAnEarlierBatchSent) {
+  EXPECT_NONFATAL_FAILURE((void)c14<fault::old_scratch>(), "after batch 1: ");
+  EXPECT_TRUE(c13<fault::old_scratch>()) << "C13 is right by luck";
+}
+
+TEST(ConformanceKitParts, C14FindsAViolationWhenTheLastResultIsCollected) {
+  EXPECT_NONFATAL_FAILURE((void)c14<fault::read_in_last_take>(),
+                          "after batch 2: the first refused access of each part: { not_declared: "
+                          "words[5], owner part 0, reader part 1");
 }
 
 TEST(ConformanceKitParts, ASecondCardIsUsedOnlyIfPartsCanLieOnIt) {

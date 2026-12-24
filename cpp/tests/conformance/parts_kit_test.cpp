@@ -41,6 +41,9 @@ struct split_bfs_traits : test_traits<tags::dynamic_bfs> {
                   batch) {
       bfs_.update(batch);
     }
+    void poison_scratch() {
+      group_.poison_scratch();
+    }
     snapshot take() {
       return bfs_.engine().levels();
     }
