@@ -21,8 +21,10 @@
 #              whole MOSP update, combined graph included): byte parity with MOSP-CUDA e220ee2 on
 #              every case, and conformance check C4 (fused == operators) on the corpus;
 #              and the cycle_count corpus of the original's CUDA backend (compare.py cycle_count
-#              --set cycle_count_cuda --configs cuda,cuda:resident through dyng-compat-cycle-enum):
-#              byte parity with CycleEnumeration-GPU 0a976ad; each skipped when its goldens
+#              --set cycle_count_cuda --configs cuda,cuda:resident,cuda:lean through
+#              dyng-compat-cycle-enum): byte parity with CycleEnumeration-GPU 0a976ad, for the
+#              fused engine in both scopes and for the lean engine (cuda:lean lists the cases with
+#              cycles above 5 vertices as left out); each skipped when its goldens
 #              ($DYNG_SCRATCH/goldens, parity/export_goldens.py) or its compat tool are missing
 #   memcheck   compute-sanitizer --tool memcheck --leak-check full on every executable with gpu
 #              tests (randomized suites with DYNG_TEST_SEEDS=2). Tests that make CUDA API calls
@@ -334,7 +336,7 @@ if ! skipped parity; then
     echo "cycle_count cuda goldens or ${compat_cc} missing; skipped"
     record "parity (cycle_count cuda goldens)" skipped
   elif heavy python3 parity/compare.py cycle_count --exe "${compat_cc}" \
-    --set cycle_count_cuda --configs cuda,cuda:resident; then
+    --set cycle_count_cuda --configs cuda,cuda:resident,cuda:lean; then
     record "parity (cycle_count cuda goldens)" passed
   else
     record "parity (cycle_count cuda goldens)" FAILED
