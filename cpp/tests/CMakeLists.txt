@@ -2268,7 +2268,9 @@ if(DYNG_MUTATION_TESTS)
   )
 endif()
 
-# The kit's checks of code on several parts: C13 and C14 on the split BFS (framework/split_bfs.hpp).
+# The kit's checks of code on several parts: C13 and C14 on the split BFS (framework/split_bfs.hpp),
+# and C15, the same tests on copies of it with one planted error each. The tests are compiled once,
+# into an object library.
 if(DYNG_ENABLE_CUDA AND TARGET dyng_dynamic_bfs)
   add_library(dyng_parts_kit_objects OBJECT conformance/parts_kit_test.cpp)
   target_link_libraries(
@@ -2289,6 +2291,75 @@ if(DYNG_ENABLE_CUDA AND TARGET dyng_dynamic_bfs)
   )
   target_include_directories(dyng_parts_conformance_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_parts_conformance_cuda_tests)
+endif()
+
+# dyng_add_exchange_mutant(NAME <name> SOURCES <files...> TESTS <object library>
+#                          [DEFINE <macro>] [FILTER <filter>])
+#
+# C15 of the conformance kit: builds an engine that runs on parts with one planted error of its
+# exchange, links it with C13 and C14 and adds the CTest parts.mutation.<name> (labels gpu, mutation,
+# parts), which passes if the tests ran to their end and one of them failed. A crash or a hang does not
+# count (mutation/run_mutant.cmake). Without DEFINE it is the control, the same build without an error,
+# and all tests must pass.
+#
+#   SOURCES  the files of the engine with the errors in it, compiled again for each error
+#   TESTS    an object library with C13 and C14 on this engine, compiled once for all of them
+#   DEFINE   the macro of the error, DYNG_MUTATION_PARTS_<NAME>
+#   FILTER   a GoogleTest filter: the tests that can find the error, if not all of them can run
+#
+# Every build, the control too, compiles SOURCES with DYNG_PARTS_TEST_DELAY=1. The engine then waits
+# at the points where an error in the order of an exchange would otherwise show by luck only, and
+# uses small inboxes and a short time limit. So an error and its control differ in one macro.
+# docs/developer/conformance.md says what the engine has to do for this. The executables are not in
+# gpu_test_executables.txt: they are wrong on purpose.
+function(dyng_add_exchange_mutant)
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;TESTS;DEFINE;FILTER" "SOURCES")
+  if(NOT arg_NAME OR NOT arg_SOURCES OR NOT arg_TESTS)
+    message(FATAL_ERROR "dyng_add_exchange_mutant: NAME, SOURCES and TESTS are required")
+  endif()
+  set(_exe dyng_parts_exchange_mutant_${arg_NAME}_tests)
+  add_executable(${_exe} ${arg_SOURCES} $<TARGET_OBJECTS:${arg_TESTS}>)
+  target_link_libraries(
+    ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+  )
+  target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  target_compile_features(${_exe} PRIVATE cxx_std_17)
+  target_compile_definitions(${_exe} PRIVATE DYNG_PARTS_TEST_DELAY=1)
+  set(_expect pass)
+  if(arg_DEFINE)
+    set(_expect fail)
+    target_compile_definitions(${_exe} PRIVATE ${arg_DEFINE}=1)
+  endif()
+  dyng_set_warnings(${_exe})
+  dyng_enable_sanitizers(${_exe})
+  dyng_set_cuda_options(${_exe})
+  dyng_mutant_cuda_architectures(${_exe})
+  add_test(NAME parts.mutation.${arg_NAME}
+           COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                   -DNAME=parts.${arg_NAME} "-DFILTER=${arg_FILTER}" -P
+                   "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_mutant.cmake"
+  )
+  set_tests_properties(
+    parts.mutation.${arg_NAME} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 300 ENVIRONMENT
+                                          "${DYNG_TEST_ENVIRONMENT}"
+  )
+endfunction()
+if(DYNG_MUTATION_TESTS AND TARGET dyng_parts_kit_objects)
+  set(_dyng_split_bfs_mutant SOURCES framework/split_bfs.cu TESTS dyng_parts_kit_objects)
+  dyng_add_exchange_mutant(NAME control ${_dyng_split_bfs_mutant})
+  foreach(_name IN ITEMS missing_barrier early_clear lost_entry first_arc_not_sent)
+    string(TOUPPER "${_name}" _define)
+    dyng_add_exchange_mutant(
+      NAME ${_name} ${_dyng_split_bfs_mutant} DEFINE DYNG_MUTATION_PARTS_${_define}
+    )
+  endforeach()
+  # Only the checked kernels of C14 refuse this read. Those of C13 would do it, and with parts on two
+  # cards the hardware ends the process then (parts.private_memory_faults).
+  dyng_add_exchange_mutant(
+    NAME undeclared_read ${_dyng_split_bfs_mutant}
+    DEFINE DYNG_MUTATION_PARTS_UNDECLARED_READ
+    FILTER *C14*
+  )
 endif()
 
 # The scaffold check (PLAN Section 4.8): scripts/new_algorithm.py generates a throwaway algorithm of

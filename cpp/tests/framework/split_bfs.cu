@@ -9,10 +9,22 @@
  * same loops and all decisions come from words that one thread, the leader, wrote before a barrier,
  * so all threads leave a loop together.
  *
- * **Delays.** With `DYNG_PARTS_TEST_DELAY=1` threads wait at two points of an exchange:
- * `before_last_entry()`, where a thread is about to write its last entry into an inbox, and
- * `before_reading_counts()`, where a thread is about to read how many entries came. Without its
- * barrier each of them then comes too late every time. This needs three things:
+ * **Planted errors.** `DYNG_MUTATION_PARTS_<NAME>` builds one error of an exchange, for the check
+ * C15 of the conformance kit (CTests `parts.mutation.<name>`):
+ *
+ * | Name | What is wrong |
+ * |---|---|
+ * | `MISSING_BARRIER` | the header is sent before all threads wrote their entries |
+ * | `EARLY_CLEAR` | the counts of the inboxes are cleared before all threads read them |
+ * | `LOST_ENTRY` | entries beyond the capacity of an inbox are dropped, and `more` stays 0 |
+ * | `UNDECLARED_READ` | a word is read from the private memory of its owner and not from the copy |
+ * | `FIRST_ARC_NOT_SENT` | a part that gets the first arc of a vertex does not get its word |
+ *
+ * **Delays.** These builds, and the control without an error, have `DYNG_PARTS_TEST_DELAY=1`. The
+ * constructor of the engine then sets the inbox capacity and the wait limit, and threads wait at two
+ * points of an exchange: `before_last_entry()`, where a thread is about to write its last entry into
+ * an inbox, and `before_reading_counts()`, where a thread is about to read how many entries came.
+ * Without its barrier each of them then comes too late every time. This needs three things:
  *
  * - The first delay is much longer than the second, or the late entry would still arrive while the
  *   reader waits.
@@ -176,6 +188,9 @@ struct part_params {
   remote_view<std::uint32_t, checked> stop[max_parts];
   const std::uint64_t* my_headers;
   const std::uint32_t* my_stop;
+#ifdef DYNG_MUTATION_PARTS_UNDECLARED_READ
+  remote_view<std::uint64_t, checked> words_of[max_parts];
+#endif
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -271,10 +286,12 @@ class part_thread {
   // ---- the phases ----------------------------------------------------------------------------
 
   __device__ bool send_new_copies() {
+#ifndef DYNG_MUTATION_PARTS_FIRST_ARC_NOT_SENT
     for_all(p_.num_new_copies, [&](std::uint32_t i) {
       const new_copy& copy = p_.new_copies[i];
       push_out(static_cast<int>(copy.part), entry_of(copy.vertex));
     });
+#endif
     barrier();
     bool busy = false;
     return exchange<phase::new_copies>(busy, 0);
@@ -372,7 +389,11 @@ class part_thread {
 
   /// What `tail` offers to its heads, from its word or from the copy of it.
   [[nodiscard]] __device__ std::uint64_t offer_of(std::uint32_t tail) const {
+#ifdef DYNG_MUTATION_PARTS_UNDECLARED_READ
+    const std::uint64_t word = p_.words_of[p_.owner[tail]].load(tail);
+#else
     const std::uint64_t word = p_.copies.load(tail);
+#endif
     return word == unreached ? unreached : make_word(level_of(word) + 1, tail);
   }
 
@@ -446,10 +467,14 @@ class part_thread {
         const std::uint32_t left = all > sent ? all - sent : 0;
         counts[j] = min(left, p_.capacity);
         total += counts[j];
+#ifndef DYNG_MUTATION_PARTS_LOST_ENTRY
         more = more || left > p_.capacity;
+#endif
       }
       write_entries(counts, total, sent);
+#ifndef DYNG_MUTATION_PARTS_MISSING_BARRIER
       barrier();
+#endif
       if (leader()) {
         talk(counts, busy, more);
       }
@@ -460,7 +485,9 @@ class part_thread {
       const bool any_busy = read_now(&ctl_->busy) != 0;
       const bool any_more = read_now(&ctl_->more) != 0;
       read_entries<now>(next);
+#ifndef DYNG_MUTATION_PARTS_EARLY_CLEAR
       barrier();
+#endif
       if (leader()) {
         for (int j = 0; j < p_.parts; ++j) {
           ctl_->incoming[j] = 0;
@@ -716,6 +743,12 @@ struct split_bfs_engine::plan {
 
 split_bfs_engine::split_bfs_engine(framework::part_group& group, split_bfs_options options)
     : group_(&group), options_(std::move(options)) {
+#if DYNG_PARTS_TEST_DELAY
+  // The builds of the planted errors, whatever the test asks for: inboxes that are often full, and an
+  // end soon after an error (about 1 s).
+  options_.inbox_capacity = 4;
+  options_.wait_limit = 2'000'000'000;
+#endif
   DYNG_EXPECTS(options_.inbox_capacity > 0 && options_.inbox_capacity <= header_count,
                "split BFS: an inbox of ", options_.inbox_capacity, " entries");
   const auto parts = static_cast<std::size_t>(group.num_parts());
@@ -953,6 +986,9 @@ void split_bfs_engine::run(const plan& todo) {
       params.inbox[other] = inbox_.template view<checked>(part, other);
       params.header[other] = headers_.template view<checked>(part, other);
       params.stop[other] = stop_.template view<checked>(part, other);
+#ifdef DYNG_MUTATION_PARTS_UNDECLARED_READ
+      params.words_of[other] = words_.template view<checked>(part, other);
+#endif
     }
     params.my_headers = headers_.own(part).data();
     params.my_stop = stop_.own(part).data();

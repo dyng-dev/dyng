@@ -49,8 +49,10 @@
  * checked before it is used. A part that waited too long or found something wrong stops all others:
  * update() throws internal_error and outcomes() tells what each part did.
  *
- * With `DYNG_PARTS_TEST_DELAY=1` split_bfs.cu waits at two named points of the exchange, so that a
- * planted error is found every time and not by luck (see there).
+ * **Planted errors** are in split_bfs.cu, one macro each. They and their control are built with
+ * `DYNG_PARTS_TEST_DELAY=1`: the threads wait at two named points of the exchange, so that an error
+ * is found every time and not by luck, and the engine takes a small inbox capacity and a short wait
+ * limit of its own.
  */
 #pragma once
 
