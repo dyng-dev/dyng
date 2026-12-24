@@ -45,9 +45,11 @@
  * the exchange, not of the round, and the number goes on over the updates. So the header of an
  * earlier exchange never looks like a new one.
  *
- * **Errors.** The one wait loop reads a stop word and a time limit, and every id from an inbox is
- * checked before it is used. A part that waited too long or found something wrong stops all others:
- * update() throws internal_error and outcomes() tells what each part did.
+ * **Errors.** The one wait loop reads a stop word and a time limit, and every id and every count that
+ * comes from another part is checked before it is used. A part that waited too long or found something
+ * wrong stops all others: update() throws internal_error and outcomes() tells what each part did.
+ * After any exception from the middle of an update, also an out_of_memory_error, the words belong to
+ * neither graph, and every later update() is refused.
  *
  * **Planted errors** are in split_bfs.cu, one macro each. They and their control are built with
  * `DYNG_PARTS_TEST_DELAY=1`: the threads wait at two named points of the exchange, so that an error
@@ -96,12 +98,22 @@ struct split_bfs_entry {
   std::uint32_t parent;  ///< the lower half of its word
 };
 
+/// What a part sends wrong, for the tests of the checks that the receiver makes.
+enum class wrong_message : std::uint8_t {
+  none,
+  no_vertex,       ///< entries with an id that the graph does not have
+  foreign_vertex,  ///< entries of a vertex that the sender does not own
+  count            ///< a header that counts more entries than an inbox holds
+};
+
 /// How a split BFS runs.
 struct split_bfs_options {
-  owner_rule owner;                       ///< who owns what; empty: owner_by_hash
-  std::uint32_t inbox_capacity = 1024;    ///< entries per sender and exchange
-  long long wait_limit = 12'000'000'000;  ///< clock cycles of one wait (about 7 s)
-  int absent_part = -1;                   ///< a part whose kernel is never started, or -1
+  owner_rule owner;                           ///< who owns what; empty: owner_by_hash
+  std::uint32_t inbox_capacity = 1024;        ///< entries per sender and exchange
+  long long wait_limit = 12'000'000'000;      ///< clock cycles of one wait (about 7 s)
+  int absent_part = -1;                       ///< a part whose kernel is never started, or -1
+  wrong_message wrong = wrong_message::none;  ///< what `wrong_part` sends to the part after it
+  int wrong_part = 0;                         ///< the part whose messages are wrong
 };
 
 /// How the kernel of a part ended.
@@ -110,7 +122,7 @@ enum class part_outcome : std::uint32_t {
   done,       ///< well
   timed_out,  ///< it waited too long for the header of another part
   stopped,    ///< another part told it to stop
-  bad_entry,  ///< an inbox held an entry that its sender cannot have written
+  bad_entry,  ///< another part sent an entry or a count that cannot be right
   list_full   ///< more vertices than a list has room for
 };
 /// The name of an outcome, for messages. @param[in] outcome The outcome.
@@ -142,7 +154,10 @@ class split_bfs_engine {
    * @brief Bring the words from the last graph to a new one. The first call computes them.
    * @param[in] num_vertices The vertices of the new graph: at least 1, never fewer than before.
    * @param[in] arcs         Its arcs (make_arc), sorted, each once.
-   * @throws internal_error if a part did not reach its end; the engine is of no use after it.
+   * @throws invalid_argument_error if they are not; nothing has changed then.
+   * @throws internal_error if a part did not reach its end, or if an earlier update failed.
+   * @throws out_of_memory_error, cuda_error from the arrays of the update. After these and an
+   *         internal_error the engine is of no use: every later call throws internal_error.
    */
   void update(std::uint32_t num_vertices, std::vector<std::uint64_t> arcs);
 
@@ -181,7 +196,7 @@ class split_bfs_engine {
   std::vector<std::uint8_t> owner_;     ///< of every vertex
   std::vector<std::uint8_t> holders_;   ///< bit j: part j has a row of the vertex
   std::uint32_t exchange_ = 0;          ///< the number of the last exchange
-  bool failed_ = false;                 ///< a part did not reach its end
+  bool failed_ = false;                 ///< an update began and did not end well
   split_bfs_work work_;                 ///< of the last update
   std::vector<part_outcome> outcomes_;  ///< of the last update
 

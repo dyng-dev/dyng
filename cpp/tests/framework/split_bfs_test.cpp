@@ -5,8 +5,10 @@
  * @brief The split BFS (split_bfs.hpp) on p = 1, 2, 4 and 8 parts: after compute() and after every
  *        batch of random chains its levels equal dynamic_bfs on one device and a BFS written here,
  *        its parents equal that BFS, every copy of a word is the word of its owner or the poison,
- *        and the arcs that all parts read together are as many as one part reads. The tests with
- *        parts on two cards skip if only one is visible (parts_support.hpp).
+ *        and the arcs that all parts read together are as many as one part reads. On trees the bytes
+ *        that the parts count are the ones that a host model expects. A missing part, a message that
+ *        cannot be right and an allocation that fails end in an error and never in a wrong result.
+ *        The tests with parts on two cards skip if they cannot lie there (parts_support.hpp).
  */
 #include "framework/split_bfs.hpp"
 
@@ -15,7 +17,9 @@
 
 #include <dyng/core/copy.hpp>
 #include <dyng/core/error.hpp>
+#include <dyng/core/memory.hpp>
 #include <dyng/core/resources.hpp>
+#include <dyng/core/stream.hpp>
 #include <dyng/core/types.hpp>
 #include <dyng/dynamic_bfs.hpp>
 #include <dyng/graph/edge_batch.hpp>
@@ -65,6 +69,7 @@ using dyng::test::split_bfs;
 using dyng::test::split_bfs_options;
 using dyng::test::split_bfs_work;
 using dyng::test::two_card_placements;
+using dyng::test::wrong_message;
 using framework::part_group;
 using framework::part_options;
 using framework::part_poison;
@@ -566,14 +571,254 @@ TEST(SplitBfsCasesOnOneCard, ParallelArcsCountOnce) {
   expect_right_everywhere(c, {{0}, {0, 0}, {0, 0, 0, 0}});
 }
 
+/// The arcs of a state as the engine takes them.
+std::vector<std::uint64_t> arcs_of(const expected_state& state) {
+  std::vector<std::uint64_t> out;
+  for (const auto& [u, v] : state.arcs) {
+    out.push_back(
+        dyng::test::make_arc(static_cast<std::uint32_t>(u), static_cast<std::uint32_t>(v)));
+  }
+  return out;
+}
+
+/// The arcs 0 -> 1 -> ... -> n - 1.
+std::vector<arc> path_of(std::int32_t n) {
+  std::vector<arc> out;
+  for (std::int32_t v = 0; v + 1 < n; ++v) out.emplace_back(v, v + 1);
+  return out;
+}
+
+/// bytes[part][to].
+using byte_table = std::vector<std::array<std::int64_t, framework::max_parts>>;
+
+/// In a tree a vertex has one path, so its word changes at most once in an update: if it is cut off
+/// or comes back. Its owner sends it then to every other part that has an arc of it, and to each such
+/// part once more when it gets its first one. An entry has 12 bytes, a header 8.
+void expect_the_bytes_of_a_tree(const std::vector<std::vector<int>>& placements) {
+  constexpr std::int32_t n = 300;
+  std::mt19937_64 rng(1337);
+  std::vector<arc> arcs;
+  for (std::int32_t v = 1; v < n; ++v) {
+    arcs.emplace_back(static_cast<std::int32_t>(rng() % static_cast<std::uint64_t>(v)), v);
+  }
+  chain tree(n, arcs);
+  const arc cut = arcs[0];  // 0 -> 1, with a large part of the tree below it
+  tree.add({cut}, {});
+  tree.add({}, {cut});
+  ASSERT_GT(tree.states[1].invalidated, 20);
+  for (const std::vector<int>& devices : placements) {
+    for (const std::uint32_t capacity : {4U, 4096U}) {
+      SCOPED_TRACE(placement_name(devices) + ", inboxes of " + std::to_string(capacity));
+      part_group group(dyng::resources::cuda(), devices);
+      split_bfs_options options;
+      options.inbox_capacity = capacity;
+      dyng::test::split_bfs_engine engine(group, options);
+      std::vector<std::set<int>> held(static_cast<std::size_t>(n));  // before the step
+      std::vector<std::int64_t> levels(static_cast<std::size_t>(n), -1);
+      levels[0] = 0;
+      for (std::size_t step = 0; step < tree.states.size(); ++step) {
+        SCOPED_TRACE("step " + std::to_string(step));
+        const expected_state& state = tree.states[step];
+        group.reset_reports();
+        engine.update(static_cast<std::uint32_t>(n), arcs_of(state));
+        ASSERT_EQ(engine.levels(), state.levels);
+        std::vector<std::set<int>> holds(static_cast<std::size_t>(n));
+        for (const auto& [u, v] : state.arcs) {
+          holds[static_cast<std::size_t>(u)].insert(engine.owner(static_cast<std::uint32_t>(v)));
+        }
+        byte_table expected(devices.size());
+        for (std::size_t v = 0; v < holds.size(); ++v) {
+          const int owner = engine.owner(static_cast<std::uint32_t>(v));
+          for (const int part : holds[v]) {
+            const int entries =
+                (held[v].count(part) == 0 ? 1 : 0) + (levels[v] != state.levels[v] ? 1 : 0);
+            if (part != owner) {
+              expected[static_cast<std::size_t>(owner)][static_cast<std::size_t>(part)] +=
+                  12 * entries;
+            }
+          }
+        }
+        byte_table seen;
+        const auto counters = group.counters();
+        for (std::size_t part = 0; part < counters.size(); ++part) {
+          seen.push_back(counters[part].bytes_to);
+          for (std::size_t to = 0; to < counters.size(); ++to) {
+            expected[part][to] += to != part ? 8 * counters[0].exchanges : 0;
+          }
+        }
+        EXPECT_EQ(seen, expected);
+        held = holds;
+        levels = state.levels;
+      }
+    }
+  }
+}
+
+TEST(SplitBfsCasesOnOneCard, TheBytesAreThoseOfTheEntriesAndHeaders) {
+  DYNG_NEED_CARDS(1);
+  expect_the_bytes_of_a_tree(one_card_placements());
+}
+
+TEST(SplitBfsCasesOnTwoCards, TheBytesAreThoseOfTheEntriesAndHeaders) {
+  DYNG_NEED_CARDS(2);
+  expect_the_bytes_of_a_tree(two_card_placements());
+}
+
+/// Passes allocations on to another resource, and refuses one of them.
+class refusing_resource {
+ public:
+  explicit refusing_resource(dyng::memory_resource_ref upstream) : upstream_(upstream) {}
+  /// Refuse allocation number `at` from now on, the next one being 1; 0: none.
+  void refuse(int at) {
+    left_ = at;
+  }
+
+  void* allocate(dyng::stream_ref stream, std::size_t bytes, std::size_t alignment) {
+    ask(bytes);
+    return upstream_.allocate(stream, bytes, alignment);
+  }
+  void deallocate(dyng::stream_ref stream, void* ptr, std::size_t bytes,
+                  std::size_t alignment) noexcept {
+    upstream_.deallocate(stream, ptr, bytes, alignment);
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment) {
+    ask(bytes);
+    return upstream_.allocate_sync(bytes, alignment);
+  }
+  void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept {
+    upstream_.deallocate_sync(ptr, bytes, alignment);
+  }
+  [[nodiscard]] dyng::memory_space space() const noexcept {
+    return upstream_.space();
+  }
+
+ private:
+  void ask(std::size_t bytes) {
+    if (left_ > 0 && --left_ == 0) {
+      throw dyng::out_of_memory_error("the test refuses " + std::to_string(bytes) + " bytes");
+    }
+  }
+
+  dyng::memory_resource_ref upstream_;
+  int left_ = 0;
+};
+
+/// Runs a chain once for every allocation of its first batch in the memory of one part. That
+/// allocation fails, and then the same batch and the ones after it are given to the engine again. It
+/// may refuse them; it must not return a wrong result.
+void expect_no_silent_error_after_a_refused_allocation(const chain& c, int part) {
+  part_group group(dyng::resources::cuda(), {0, 0});
+  dyng::resources handle = group.res(part);  // shares its memory resource with the group's
+  const dyng::memory_resource_ref original = handle.memory();
+  refusing_resource refusing(original);
+  handle.set_memory_resource(refusing);
+  bool refused = true;
+  for (int at = 1; refused; ++at) {
+    SCOPED_TRACE("allocation " + std::to_string(at) + " of part " + std::to_string(part));
+    ASSERT_LT(at, 100);
+    split_bfs_options options;
+    options.owner = [](std::uint32_t vertex) { return static_cast<int>(vertex % 2); };
+    dyng::test::split_bfs_engine engine(group, options);
+    const auto update = [&](std::size_t step) {
+      engine.update(static_cast<std::uint32_t>(c.states[step].n), arcs_of(c.states[step]));
+    };
+    update(0);
+    ASSERT_EQ(engine.levels(), c.states[0].levels);
+    refusing.refuse(at);
+    refused = false;
+    try {
+      update(1);
+    } catch (const dyng::out_of_memory_error&) {
+      refused = true;
+    }
+    refusing.refuse(0);
+    for (std::size_t step = refused ? 1 : 2; step < c.states.size(); ++step) {
+      SCOPED_TRACE("step " + std::to_string(step));
+      try {
+        update(step);
+      } catch (const dyng::internal_error& e) {
+        EXPECT_TRUE(refused) << e.what();
+        continue;
+      }
+      EXPECT_EQ(engine.levels(), c.states[step].levels);
+      EXPECT_EQ(engine.parents(), c.states[step].parents);
+    }
+    EXPECT_TRUE(refused || at > 10) << "the update allocates less than the test expects";
+  }
+  handle.set_memory_resource(original);
+}
+
+TEST(SplitBfsCasesOnOneCard, ARefusedAllocationIsNeverAWrongResult) {
+  DYNG_NEED_CARDS(1);
+  chain same_size(4, path_of(4));
+  same_size.add({{0, 1}}, {});
+  same_size.add({}, {{0, 2}});
+  chain growing(4, path_of(4));
+  growing.add({{0, 1}}, {{3, 4}, {0, 3}});
+  growing.add({}, {{4, 5}, {5, 6}});
+  growing.add({{0, 3}}, {{0, 6}, {6, 7}});
+  for (const int part : {0, 1}) {
+    expect_no_silent_error_after_a_refused_allocation(same_size, part);
+    expect_no_silent_error_after_a_refused_allocation(growing, part);
+  }
+}
+
+/// One part sends the next one an entry or a count that cannot be right. The receiver must find it
+/// before it uses it, so its views refuse nothing, and all others must be stopped by it long before
+/// they would give up on their own.
+void expect_a_wrong_message_stops_all(const std::vector<std::vector<int>>& placements) {
+  const chain c(64, path_of(64));  // vertex v belongs to part v % p and is sent to the next one
+  for (const std::vector<int>& devices : placements) {
+    const int parts = static_cast<int>(devices.size());
+    if (parts == 1) continue;
+    part_group group(dyng::resources::cuda(), devices, options_of(part_poison::pattern, true));
+    for (const wrong_message wrong :
+         {wrong_message::no_vertex, wrong_message::foreign_vertex, wrong_message::count}) {
+      for (const int sender : {0, parts - 1}) {
+        SCOPED_TRACE(placement_name(devices) + ", error " +
+                     std::to_string(static_cast<int>(wrong)) + " of part " +
+                     std::to_string(sender));
+        const int receiver = (sender + 1) % parts;
+        split_bfs_options options;
+        options.owner = [parts](std::uint32_t vertex) {
+          return static_cast<int>(vertex % static_cast<std::uint32_t>(parts));
+        };
+        options.wrong = wrong;
+        options.wrong_part = sender;
+        dyng::test::split_bfs_engine engine(group, options);
+        const auto run = [&] { engine.update(64, arcs_of(c.states[0])); };
+        group.reset_reports();
+        const auto start = std::chrono::steady_clock::now();
+        EXPECT_THAT(run, ::testing::ThrowsMessage<dyng::internal_error>(::testing::HasSubstr(
+                             "part " + std::to_string(receiver) +
+                             " got a message that is wrong from part " + std::to_string(sender))));
+        const std::chrono::duration<double> seconds = std::chrono::steady_clock::now() - start;
+        EXPECT_LT(seconds.count(), 5.0) << "a part waits 7 s before it gives up";
+        std::vector<part_outcome> expected(devices.size(), part_outcome::stopped);
+        expected[static_cast<std::size_t>(receiver)] = part_outcome::bad_entry;
+        EXPECT_EQ(engine.outcomes(), expected);
+        EXPECT_THAT(group.violations(), ::testing::IsEmpty()) << "a wrong count or id was used";
+        EXPECT_THROW(run(), dyng::internal_error) << "the words are of no use any more";
+      }
+    }
+    (void)expect_run_is_right(c, group);
+  }
+}
+
+TEST(SplitBfsCasesOnOneCard, AWrongMessageIsFoundAndStopsAllParts) {
+  DYNG_NEED_CARDS(1);
+  expect_a_wrong_message_stops_all(one_card_placements());
+}
+
+TEST(SplitBfsCasesOnTwoCards, AWrongMessageIsFoundAndStopsAllParts) {
+  DYNG_NEED_CARDS(2);
+  expect_a_wrong_message_stops_all(two_card_placements());
+}
+
 /// Without one part all others must end with an error soon, and the parts can run again.
 void expect_a_missing_part_is_an_error(const std::vector<std::vector<int>>& placements) {
   const chain c = random_chain(1329);
-  std::vector<std::uint64_t> arcs;
-  for (const auto& [u, v] : c.states[0].arcs) {
-    arcs.push_back(
-        dyng::test::make_arc(static_cast<std::uint32_t>(u), static_cast<std::uint32_t>(v)));
-  }
+  const std::vector<std::uint64_t> arcs = arcs_of(c.states[0]);
   for (const std::vector<int>& devices : placements) {
     SCOPED_TRACE(placement_name(devices));
     const int parts = static_cast<int>(devices.size());

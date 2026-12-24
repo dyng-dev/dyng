@@ -188,6 +188,11 @@ struct part_params {
   remote_view<std::uint32_t, checked> stop[max_parts];
   const std::uint64_t* my_headers;
   const std::uint32_t* my_stop;
+
+  // What this part sends wrong to the part after it (wrong_message), or nothing.
+  bool wrong_entries;
+  bool wrong_count;
+  std::uint32_t wrong_id;  ///< the id in its entries
 #ifdef DYNG_MUTATION_PARTS_UNDECLARED_READ
   remote_view<std::uint64_t, checked> words_of[max_parts];
 #endif
@@ -230,10 +235,13 @@ class part_thread {
         exchange_(params.exchange) {}
 
   __device__ void run() {
-    if (!send_new_copies() || !do_phase<phase::raise>() || !do_phase<phase::fall>()) {
-      return;  // the outcome says why
+    const bool ended =
+        send_new_copies() && do_phase<phase::raise>() && do_phase<phase::fall>();  // or an outcome
+    if (arcs_ != 0) {
+      // Once per thread and update: an atomic per thread and round would cost more than the exchange.
+      p_.report->add_entries_read(arcs_);
     }
-    if (leader()) {
+    if (ended && leader()) {
       ctl_->exchange = exchange_;
       end_with(part_outcome::done, p_.me);  // unless the last entries were wrong
     }
@@ -354,13 +362,12 @@ class part_thread {
   /// Works on the rows of the queued vertices. The entries count, not the words: those may already
   /// be the ones of the next round.
   template <phase now>
-  __device__ void expand(int which) const {
-    std::uint64_t arcs = 0;
+  __device__ void expand(int which) {
     for_all(size_of(&ctl_->frontier[which]), [&](std::uint32_t i) {
       const entry e = p_.frontier[which][i];
       const std::uint32_t end = p_.out_ptr[e.id + 1];
       for (std::uint32_t a = p_.out_ptr[e.id]; a < end; ++a) {
-        ++arcs;
+        ++arcs_;
         if constexpr (now == phase::raise) {
           lose_word(e.id, p_.out_head[a]);
         } else {
@@ -368,7 +375,6 @@ class part_thread {
         }
       }
     });
-    count_arcs(arcs);
   }
 
   /// Raise: `head` loses its word if `tail` is its parent. Only one arc has both, so only one thread
@@ -401,12 +407,11 @@ class part_thread {
   /// taken before the first word changes: the words of the raise phase, whatever the timing.
   __device__ void first_offers() {
     const std::uint32_t num_invalid = size_of(&ctl_->invalid);
-    std::uint64_t arcs = 0;
     for_all(num_invalid, [&](std::uint32_t i) {
       const std::uint32_t v = p_.invalid[i];
       std::uint64_t best = unreached;
       for (std::uint32_t a = p_.in_ptr[v]; a < p_.in_ptr[v + 1]; ++a) {
-        ++arcs;
+        ++arcs_;
         const std::uint64_t word = offer_of(p_.in_tail[a]);
         best = word < best ? word : best;
       }
@@ -415,18 +420,11 @@ class part_thread {
     for_all(p_.num_inserted, [&](std::uint32_t i) {
       p_.offers[static_cast<std::size_t>(num_invalid) + i] = offer_of(tail_of(p_.inserted[i]));
     });
-    count_arcs(arcs);
     barrier();
     for_all(num_invalid, [&](std::uint32_t i) { offer(p_.invalid[i], p_.offers[i]); });
     for_all(p_.num_inserted, [&](std::uint32_t i) {
       offer(head_of(p_.inserted[i]), p_.offers[static_cast<std::size_t>(num_invalid) + i]);
     });
-  }
-
-  __device__ void count_arcs(std::uint64_t arcs) const {
-    if (arcs != 0) {
-      p_.report->add_entries_read(arcs);
-    }
   }
 
   // ---- the exchange --------------------------------------------------------------------------
@@ -504,6 +502,11 @@ class part_thread {
     }
   }
 
+  /// The part that gets the wrong messages of this one, if it sends any.
+  [[nodiscard]] __device__ int next_part() const {
+    return (p_.me + 1) % p_.parts;
+  }
+
   /// Every thread outside the leader's warp writes its share of the entries.
   __device__ void write_entries(const std::uint32_t (&counts)[max_parts], std::uint32_t total,
                                 std::uint32_t sent) const {
@@ -517,7 +520,11 @@ class part_thread {
       if (i + writers >= total) {
         before_last_entry();
       }
-      p_.inbox[to.part].store(slot(p_.me) * p_.capacity + to.at, p_.outbox[from]);
+      entry e = p_.outbox[from];
+      if (p_.wrong_entries && to.part == next_part()) {
+        e.id = p_.wrong_id;
+      }
+      p_.inbox[to.part].store(slot(p_.me) * p_.capacity + to.at, e);
     }
   }
 
@@ -531,9 +538,11 @@ class part_thread {
     __threadfence_system();  // the entries arrive before the header
     for (int j = 0; j < p_.parts; ++j) {
       if (j != p_.me) {
-        p_.header[j].store(slot(p_.me), static_cast<std::uint64_t>(exchange_) << 32 |
-                                            (busy ? header_busy : 0) | (more ? header_more : 0) |
-                                            counts[j]);
+        const std::uint32_t count =
+            p_.wrong_count && j == next_part() ? p_.capacity + 1 : counts[j];
+        p_.header[j].store_now(slot(p_.me), static_cast<std::uint64_t>(exchange_) << 32 |
+                                                (busy ? header_busy : 0) |
+                                                (more ? header_more : 0) | count);
         p_.report->add_bytes_to(j, counts[j] * sizeof(entry) + sizeof(std::uint64_t));
       }
     }
@@ -576,7 +585,7 @@ class part_thread {
   __device__ void stop_all() const {
     for (int j = 0; j < p_.parts; ++j) {
       if (j != p_.me) {
-        p_.stop[j].store(0, 1U);
+        p_.stop[j].store_now(0, 1U);
       }
     }
     __threadfence_system();
@@ -625,6 +634,7 @@ class part_thread {
   std::uint32_t rank_;
   std::uint32_t threads_;
   std::uint32_t exchange_;  ///< the number of the exchange that runs, or of the last one
+  std::uint64_t arcs_ = 0;  ///< arcs that this thread read
 };
 
 template <bool checked>
@@ -720,7 +730,7 @@ std::string_view to_string(part_outcome outcome) noexcept {
     case part_outcome::stopped:
       return "was stopped while it waited for part";
     case part_outcome::bad_entry:
-      return "got an entry that is wrong from part";
+      return "got a message that is wrong from part";
     case part_outcome::list_full:
       return "had more vertices than a list has room for";
   }
@@ -785,11 +795,15 @@ void split_bfs_engine::update(std::uint32_t num_vertices, std::vector<std::uint6
     DYNG_EXPECTS(std::max(tail_of(arc), head_of(arc)) < num_vertices, "split BFS: the arc ",
                  tail_of(arc), " -> ", head_of(arc), " in a graph of ", num_vertices, " vertices");
   }
+  // From here on the state belongs to neither graph, until run() has seen every part end well. A
+  // failed allocation in between must not leave an engine that takes the new arcs for done.
+  failed_ = true;
   grow(num_vertices);
   const plan todo = compare(arcs);
   arcs_ = std::move(arcs);
   run(todo);
   holders_ = todo.holders;
+  failed_ = false;
 }
 
 /// New vertices get an owner and start unreached; the source starts at level 0.
@@ -992,9 +1006,20 @@ void split_bfs_engine::run(const plan& todo) {
     }
     params.my_headers = headers_.own(part).data();
     params.my_stop = stop_.own(part).data();
+    if (part == options_.wrong_part) {
+      params.wrong_count = options_.wrong == wrong_message::count;
+      params.wrong_entries = options_.wrong == wrong_message::no_vertex ||
+                             options_.wrong == wrong_message::foreign_vertex;
+      params.wrong_id = num_vertices_;
+      if (options_.wrong == wrong_message::foreign_vertex) {
+        const auto foreign = std::find_if(owner_.begin(), owner_.end(),
+                                          [&](std::uint8_t owner) { return owner != part; });
+        DYNG_EXPECTS(foreign != owner_.end(), "split BFS: part ", part, " owns every vertex");
+        params.wrong_id = static_cast<std::uint32_t>(foreign - owner_.begin());
+      }
+    }
     start_kernel(*group_, params);
   };
-  failed_ = true;  // until every part has reached its end
   for (int part = 0; part < parts; ++part) {
     if (part == options_.absent_part) {
       continue;
@@ -1037,7 +1062,6 @@ void split_bfs_engine::run(const plan& todo) {
   work_.raise_rounds = ends[0].raise_rounds;
   work_.fall_rounds = ends[0].fall_rounds;
   exchange_ = ends[0].exchange;
-  failed_ = false;
 }
 
 // ------------------------------------------------------------------------------------------------
