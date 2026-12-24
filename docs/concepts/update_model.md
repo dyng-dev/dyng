@@ -153,8 +153,9 @@ new algorithms is **Tier A**: the steps written with shared operators (advance, 
 invalidate_subtree, group_by_owner, count_delta, ...). The option `cuda_engine` (`automatic`,
 `fused`, `operators`, `lean`) selects between them where both exist, and a conformance check
 requires all engines of an algorithm to give identical results. `lean` is the name for an engine
-that stores no derived rows and trades time for memory. No algorithm has one yet: on the cuda
-backend it is refused before anything changes, and `automatic` never chooses it.
+that stores no derived rows and trades time for memory. {doc}`../algorithms/cycle_count` has one on
+the cuda backend (new in 0.5), for cycles of up to 5 vertices. Every other algorithm refuses the name
+there before anything changes, and `automatic` never chooses it.
 
 The framework itself (`problem_base`, the enactors, frontiers and operators) is extracted from
 the first two ported algorithms in milestone M3; it is internal until 0.6.

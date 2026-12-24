@@ -54,7 +54,8 @@ framework's enactors (`docs/developer/framework.md`) with the ownership rule
 backend is Tier B: the framework runs `normalize` and the subtraction on G_t (`count(-)`, the delete
 phase of the ported kernels on the resident device graph), and `enact_fused`
 (`cycle_count.enact_fused`) runs the insert phase, the histogram copy and the delta inside the same
-stages as the host backends.
+stages as the host backends. With `engine::lean` the two phases count by joins instead (Section 4,
+"The lean engine"), and `enact_lean` (`cycle_count.enact_lean`) takes the place of `enact_fused`.
 
 | Step | Hook (profiler stage) | What it does | Original |
 |---|---|---|---|
@@ -161,7 +162,7 @@ file, `--batch FILE` reads it back); `--backend` and `--threads` choose the back
 | `max_length` | -1 | longest counted length (>= 2), or -1: no bound. The histogram has min(k, max(n, 2)) + 1 entries (no simple cycle is longer than n), so a bound far above n costs nothing. Without a bound see Section 5 for the cost per backend. Fixed at `compute()` |
 | `method` | `search_method::johnson` | the search (the only one); fixed at `compute()` |
 | `mode` | `cycle_mode::simple` | static simple cycles (time-window and temporal modes: 0.5); fixed at `compute()` |
-| `cuda_engine` | `engine::automatic` | cuda only: `automatic` and `fused` run the fused kernels (Tier B); `operators` and `lean` throw `not_supported_error` (no operators engine in 0.1, and no lean engine yet) |
+| `cuda_engine` | `engine::automatic` | cuda only: `automatic` and `fused` run the fused kernels (Tier B). `lean` (new in 0.5) selects the lean engine for `update()`: the same counts by joins of neighbour lists, for cycles of up to 5 vertices (Section 4); with a longer effective bound, so also with the default bound on a graph of more than 5 vertices, `compute()` and `update()` throw `not_supported_error` before anything changes. `automatic` never chooses it. `operators` throws `not_supported_error` (there is no operators engine) |
 | `scheduler` | `cuda_scheduler::work_queue` | cuda `compute()` only: the work queue, or `naive` (one thread per root; the original's debugging and parity path) |
 | `work_items` | `cuda_work_items::automatic` | cuda `compute()` with the work queue: `roots`, `edges` (r -> v1, v1 > r), `two_hop` (r -> v1 -> v2, numbered implicitly), or `automatic` (the original's rule: edges up to k = 3 and at k = 4 below 16 edges per vertex, two-hop otherwise). Every cycle has exactly one prefix of each kind: the counts never depend on it |
 
@@ -170,8 +171,9 @@ phases), `cycles_removed` / `cycles_added`, and the inherited counters with thei
 meaning: `affected` (the number of lengths whose count changed), `frontier_visits` (the change
 edges searched, deletions + insertions), `iterations` (always 0: no iterative loop),
 `fallback_used` (always false), `converged` (always true), `engine_used` (`engine::operators`
-on the host backends, `engine::fused` on cuda). Every counter is deterministic for cycle_count, including the two that
-`update_stats` calls schedule-dependent. `result`: `counts()`, `count(len)`, `total()`,
+on the host backends; on cuda `engine::fused`, or `engine::lean` if `cuda_engine` asks for it).
+Every counter is deterministic for cycle_count, including the two that `update_stats` calls
+schedule-dependent. `result`: `counts()`, `count(len)`, `total()`,
 `bound()` (min(k, max(n, 2))), `get_options()`, `set_options()` (the tunables `cuda_engine`,
 `scheduler` and `work_items` change; `max_length`, `method` and `mode` are fixed at `compute()`
 and a change throws `invalid_argument_error`), `clone()`. A result poisoned by a failed update
@@ -248,6 +250,55 @@ offsets they are the original's 32-bit ones). Two things differ by design:
 
 The histograms are copied back to the host at the end of every call (the result is a host array on
 every backend).
+
+**The lean engine** (cuda, `cuda_engine = engine::lean`; new in 0.5) is dynG's own second engine for
+`update()`. The fused engine searches paths, with one kernel that holds the path of each thread. The
+lean engine joins neighbour lists, with a join of its own for each cycle length. Its counts are the
+same integers, on every graph and batch that both take. `compute()` runs the same static count with
+both engines, so what the option changes is the update.
+
+For a changed edge s -> t, with N+(v) the out-neighbours and N-(v) the in-neighbours of v:
+
+| Length | Cycle | What is counted |
+|---|---|---|
+| 2 | s -> t -> s | whether t -> s exists |
+| 3 | s -> t -> a -> s | the common vertices of N+(t) and N-(s) |
+| 4 | s -> t -> a -> b -> s | for every a in N+(t), the common vertices of N+(a) and N-(s) except t |
+| 5 | s -> t -> a -> x -> b -> s | the half paths t -> a -> x and x -> b -> s that meet in the same x, without those with a = b |
+
+- **Each cycle is counted once.** As in the fused engine, a cycle through several changed edges
+  belongs to the one with the smallest position in the sorted change list of its phase. The lean
+  engine needs no lookup in that list: the entries of the rows are marked if the batch changed them,
+  and a marked edge u -> v has a greater position than s -> t exactly if (u, v) is greater than
+  (s, t).
+- **Walk or scan (bounds 3 and 4).** The engine reads the out-edges of the graph only, and finds the
+  last edge of a cycle in one of two ways. It *walks* the paths from t along the out-edges and looks
+  s up in the row of the last vertex. Or it *scans* all edges of the graph once, collects N-(s) for
+  the source s of every changed edge, and joins the out-rows with these lists. One scan before the
+  commit serves both phases: it collects the in-neighbours in G_t for the deletions and those in
+  G_{t+1} for the insertions. The engine takes the cheaper way for each update by the rule of
+  Section 5; the choice never changes a count. If a scan finds more than 64 Mi in-neighbours, the
+  work is divided: one scan per phase and group of sources, on the graph of that phase.
+- **Length 5.** With a bound of 5 each phase first makes the in-neighbour lists of its whole graph,
+  as scratch memory. The half paths of the smaller side of a changed edge are counted in a hash table
+  of their end points x, and the half paths of the other side look their x up in it. Lengths 3 and 4
+  use the in-neighbour lists as well, so nothing is scanned for them.
+- **Nothing is kept.** The graph and the result hold nothing for this engine between two updates, and
+  `store_transposed` makes no difference. All scratch memory is leased from the workspace pool of
+  the resources handle. The engine can change from one update to the next (`set_options()`).
+- **Limit.** The engine has one join per length, for lengths up to 5. The effective bound
+  min(k, max(n, 2)), with n after the batch and with every vertex that the batch names, must not be
+  larger (Section 6).
+
+Scratch memory of an update with the lean engine. It does not grow with the number of cycles or
+paths; a *pair* is a changed edge and one of its first hops:
+
+| Needed for | Memory |
+|---|---|
+| every update | 8 bytes per changed edge; 4 bytes per edge of the graph for the marks, if the graph brings none |
+| bound 4 | 16 bytes per pair, for at most 4 Mi pairs at a time |
+| a scan | 2 bits per vertex, 20 bytes per in-neighbour that it collects, 8 bytes per changed edge, 8 bytes per piece of 1,024 entries of a longer row |
+| bound 5 | 32 bytes per pair, for about 4 Mi pairs at a time (the pairs of one change are not divided), 40 bytes per changed edge (64 if the tables are divided), 4 bytes per edge and one offset per vertex for the in-neighbour lists, 8 bytes per slot of the hash tables, at most 16 Mi slots |
 
 ## 5. Complexity and performance notes
 
@@ -405,6 +456,34 @@ its own measurements give update-vs-recompute ratios of 1.2x on DD, 5.2x on GitH
 Twitch and 34x on COLLAB (CUDA, 25K+25K, k = 4). Speedups reported against the paper's slower
 kernels do not carry over.
 
+**The lean engine** (cuda). The work of an update beyond Step 0, the commit and the marks, with
+d+(v) and d-(v) the out- and in-degree of v, m the edges of the graph, and sums over the changed
+edges s -> t of a phase:
+
+| Bound | Way | Steps |
+|---|---|---|
+| 3 | walk | Σ d+(t) lookups of s in a row |
+| 3 | scan | m, then Σ min(d+(t), d-(s)) lookups |
+| 4 | walk | Σ d+(t) + Σ over a in N+(t) of d+(a), lookups of s in a row |
+| 4 | scan | m, then Σ over a in N+(t) of min(d+(a), d-(s)) lookups |
+| 5 | in-rows | 2 m per phase for the in-neighbour lists, then Σ over a in N+(t) of d+(a) and Σ over b in N-(s) of d-(b), the half paths that fill or read the tables, and the lookups of lengths 3 and 4 |
+
+A lookup is a binary search in a sorted row. The length 5 therefore costs two hops from both ends of
+a changed edge instead of three hops from one end.
+
+*The rule for bounds 3 and 4.* Before the commit the engine adds up W, the hops of all walks: Σ d+(t)
+for bound 3, and Σ d+(t) + Σ over a in N+(t) of d+(a) for bound 4, over the deleted and the inserted
+edges and with the degrees of G_t. It walks if W < m / 25 + 200,000 and scans otherwise. So small
+batches walk, and the cost of the scan does not grow with the batch. The two constants come from an
+earlier implementation, measured on one GPU; they are not tuned for this one.
+
+% lean-engine-times: the table of the measured times goes here (graph, batch, bound, fused, lean,
+% scratch memory, commit, machine, clocks), and replaces the next paragraph.
+
+*Measured times.* There are none on this page yet. `parity/cycle_count_perf.py run --backend cuda
+--cuda-engine lean` measures the engine on the cases of the tables above. Until then, measure both
+engines on your own graph before you choose one.
+
 ## 6. Limitations
 
 - Exact counting is exponential in the length bound. Without a bound the OpenMP `compute()` and
@@ -416,6 +495,10 @@ kernels do not carry over.
   therefore works only on graphs of at most 64 vertices; set `max_length`. As in the original, a
   graph without edges counts (the zero histogram) before the bound is checked; `update()` checks
   it on every batch.
+- The lean engine (cuda, `cuda_engine = engine::lean`) counts cycles of at most 5 vertices: with a
+  larger effective bound `compute()` and `update()` throw `not_supported_error`, which names the
+  limit and the fused engine. Without a bound it therefore works only on graphs of at most 5
+  vertices.
 - On cuda the per-length sums on the device wrap at 2^64, as the original's do (only the host-side
   merge of an update's two phases throws `capacity_error`), and a normalized batch of 0x7f7f7f7f
   or more deletions or insertions exceeds the 32-bit change ids (`capacity_error`, nothing changed).
@@ -498,6 +581,7 @@ modes).
 | `change_rows_kernel`, `next_degree_kernel`, `build_next_rows_kernel` (G_{t+1} on the device) | `detail::apply_set_batch_device` (`graph/apply_set_device.cu`), the commit of a resident graph |
 | `kMaxDeviceCycleLength` | `detail::cycle_count_max_device_length` (64) |
 | `engine::count_histogram`, `engine::update_histogram` | `cycle_count::compute`, `cycle_count::update` |
+| none: the lean engine is dynG's own. From the original it has the ownership rule (`count_owned_cycles_kernel`) and the marks (`mark_owners_kernel`) | `cycle_count::update` with `engine::lean` on `resources::cuda()`: `join.cuh` (what is counted for one changed edge), `lean_engine.cu` (the kernels and how the work is divided), `lean_engine.hpp` (its limit, the rule, its workspace); the rows are read through `util/row_access.cuh` |
 | `cycle-enum` (CLI) | the commands `dyng cycle_count compute` (`--task count`) and `dyng cycle_count update` (`--task update`), with the flag table of {doc}`../api/cli`; for parity runs, the drop-in clone `dyng-compat-cycle-enum` (`tools/compat/cycle_enum`) |
 | `generate_batch`, `read_graph_view` | `generators::legacy::cycle_enum_batch` (the command `dyng generate cycle_enum_batch`), `io::read_edge_list` |
 | `tests/support/cycle_oracles.hpp`, `count_simple_cycles_bruteforce` | `testing::oracle_simple_cycles`, `testing::brute_force_simple_cycles`, `testing::edge_set_after_batch` |

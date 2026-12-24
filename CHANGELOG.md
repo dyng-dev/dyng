@@ -10,17 +10,31 @@ Before 0.1.0 anything may change.
 
 ### Added
 
+- `cycle_count` has a lean engine on the cuda backend (`cuda_engine = engine::lean`, Python
+  `cuda_engine="lean"`, command line `--cuda-engine lean`). It updates the histogram by joining the
+  neighbour lists at the changed edges instead of searching paths, and gives the counts of the fused
+  engine. It keeps nothing in the graph or the result between updates; its scratch memory comes from
+  the workspace pool. It counts cycles of up to 5 vertices: with a larger effective bound, or without
+  a bound on a graph of more than 5 vertices, `compute()` and `update()` throw `not_supported_error`
+  (Python: `NotSupportedError`) before anything changes. `compute()` runs the same static count with
+  both engines, and `engine::automatic` still means the fused engine
+  (docs/algorithms/cycle_count.md, Sections 4 to 6).
+- `dyng-compat-cycle-enum --cuda-engine automatic|fused|operators|lean`, which also prints the engine
+  that ran in an update (`engine_used=` on standard error). `parity/compare.py cycle_count` takes
+  the configuration `cuda:lean`: it replays the goldens with that engine, requires that it ran, and
+  lists the cases above 5 vertices as left out. `parity/cycle_count_perf.py run` takes
+  `--cuda-engine`. Without the options the programs do what they did.
 - `dyng::engine::lean`, a fourth value of `enum class engine`, and its name `"lean"`: Python's
   `cuda_engine="lean"` in the `Options` of `sssp`, `mosp`, `cycle_count`, `triad_count`,
   `label_propagation` and `hyper_sssp`, and `--cuda-engine lean` on the command line. It is the
   name for an engine that stores no derived rows and trades time for memory; it gives the results
-  of the other engines. **No algorithm has one yet**: on the cuda backend `compute()` and
-  `update()` throw `not_supported_error` (Python: `NotSupportedError`) before anything changes,
-  with a message that names the engines that exist, and so does `mosp::result::from_arrays()`,
-  which solves the combined graph. The host backends ignore the option, as before, and
-  `engine::automatic` never chooses it. This changes a frozen declaration, `enum class engine`: the
-  value is appended, so the other values, the defaults and every existing call keep their meaning;
-  a `switch` over the engines without a `default` gets a compiler warning.
+  of the other engines. **Only `cycle_count` has one**: in the other algorithms `compute()` and
+  `update()` on the cuda backend throw `not_supported_error` (Python: `NotSupportedError`) before
+  anything changes, with a message that names the engines that exist, and so does
+  `mosp::result::from_arrays()`, which solves the combined graph. The host backends ignore the
+  option, as before, and `engine::automatic` never chooses it. This changes a frozen declaration,
+  `enum class engine`: the value is appended, so the other values, the defaults and every existing
+  call keep their meaning; a `switch` over the engines without a `default` gets a compiler warning.
 - The framework's third pair of engine hooks, `enact_lean` and `compute_lean` (stage
   `<algo>.enact_lean`), and the conformance kit's comparison of a lean engine with the fused one
   (C4) and its budget (C8). Both are internal (docs/developer/framework.md, conformance.md).
@@ -28,8 +42,8 @@ Before 0.1.0 anything may change.
   neighbour ids, the mark a running batch puts on an entry, and two searches in a sorted row, over
   any storage that has these members (ADR 0122). A reader says which graph it wants: the one before
   the batch, the one after it, or the edges the batch leaves alone; a graph that the rows of the
-  running pass cannot show does not compile. Internal; no engine uses it yet, and the existing
-  engines keep their own readers.
+  running pass cannot show does not compile. Internal; the lean engine of `cycle_count` reads
+  through it, and the other engines keep their own readers.
 
 ### Changed
 
