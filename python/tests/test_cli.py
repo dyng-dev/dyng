@@ -272,6 +272,68 @@ def test_cycle_count_update_from_batch_files(
     assert s5 == 2 and "one batch" in err
 
 
+def test_cycle_count_cuda_engine_flag_is_ignored_on_the_host(
+    capsys: pytest.CaptureFixture[str], data: Path
+) -> None:
+    """--cuda-engine names every engine (dyng.cycle_count.Options.cuda_engine); a host backend
+    ignores it, so the lean engine's limit does not apply there."""
+    g = data / "cycle_enum" / "generator" / "graph300.txt"
+    gen = ["--num-deletions", "50", "--num-insertions", "60", "--seed", "12345"]
+    for backend in BACKENDS:
+        common = ["cycle_count", "update", "--graph", g, *gen, "--backend", backend]
+        for length in (5, 6):
+            texts = set()
+            for engine in ("automatic", "fused", "operators", "lean"):
+                status, text, err = run(
+                    capsys, *common, "--max-length", length, "--cuda-engine", engine
+                )
+                assert status == 0, err
+                texts.add(text)
+            assert len(texts) == 1, (backend, length)
+    status, _, err = run(capsys, *common, "--max-length", 5, "--cuda-engine", "warp")
+    assert status == 2 and "invalid choice" in err
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not dyng.config()["backends"]["cuda"],
+    reason="needs a CUDA plugin module and a visible CUDA device",
+)
+def test_cycle_count_runs_the_lean_engine_on_cuda(
+    capsys: pytest.CaptureFixture[str], data: Path
+) -> None:
+    g = data / "cycle_enum" / "generator" / "graph300.txt"
+    common = ["--graph", g, "--backend", "cuda"]
+    for length in (3, 4, 5):
+        texts = {}
+        for engine in ("fused", "lean"):
+            status, texts[engine], err = run(
+                capsys, "cycle_count", "compute", *common, "--max-length", length,
+                "--cuda-engine", engine,
+            )  # fmt: skip
+            assert status == 0, err
+        before = texts["fused"]
+        assert texts["lean"] == before
+        for seed in (12345, 1, 2):
+            gen = ["--num-deletions", "50", "--num-insertions", "60", "--seed", seed]
+            for engine in ("fused", "lean"):
+                status, texts[engine], err = run(
+                    capsys, "cycle_count", "update", *common, *gen, "--max-length", length,
+                    "--cuda-engine", engine, "--compare-recompute",
+                )  # fmt: skip
+                assert status == 0 and "match=yes" in err, err
+            assert texts["lean"] == texts["fused"] != before, (seed, length)
+    # The engine's limit, for the update and for the count, whose default has no bound.
+    limit = "lean engine counts cycles of up to 5 vertices"
+    for argv in (
+        ["update", *common, *gen, "--max-length", 6],
+        ["compute", *common, "--max-length", 6],
+        ["compute", *common],
+    ):
+        status, text, err = run(capsys, "cycle_count", *argv, "--cuda-engine", "lean")
+        assert status == 1 and text == "" and "dyng: error:" in err and limit in err, (argv, err)
+
+
 def test_text_batch_errors(capsys: pytest.CaptureFixture[str], data: Path, tmp_path: Path) -> None:
     g = data / "cycle_enum" / "parser" / "reference_sample.txt"
     for text in ("* 1 2\n", "+ 1\n", "- 1 x\n"):

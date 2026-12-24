@@ -7,8 +7,8 @@ wheel installed (``pip install "dyng[cu13]"``; ci/plugin_wheels.sh and the plugi
 ci/gpu_local.sh run them on GPU 1). Elsewhere they skip.
 
 - sssp, cycle_count and mosp on CUDA equal the sequential backend element by element (compute,
-  update, ``dyng.update``), on random graphs and both CUDA engines; so do the tutorial algorithms
-  dynamic_bfs and triangle_delta;
+  update, ``dyng.update``), on random graphs and the CUDA engines each of them has; so do the
+  tutorial algorithms dynamic_bfs and triangle_delta;
 - a subset of the committed goldens of the pinned originals (cpp/tests/data, the same fixtures as
   the C++ parity tests): MOSP's files byte for byte, CycleEnumeration-GPU's CUDA histograms;
 - ``dyng.Array`` in device memory: metadata, host copies, ``__cuda_array_interface__``,
@@ -46,6 +46,9 @@ pytestmark = [
 ]
 
 ENGINES = ["fused", "operators"]
+CYCLE_COUNT_ENGINES = ["fused", "lean"]
+#: The longest cycles that cycle_count's lean engine counts.
+LEAN_MAX_LENGTH = 5
 
 
 @pytest.fixture(scope="module")
@@ -137,9 +140,19 @@ def test_sssp_on_cuda_equals_sequential(
     assert dyng.testing.check_sssp_tree(graphs["cuda"], trees["cuda"])
 
 
-@pytest.mark.parametrize(("n", "m", "max_length"), [(40, 160, 3), (40, 160, 5), (12, 30, -1)])
+@pytest.mark.parametrize(
+    ("n", "m", "max_length", "engine"),
+    [
+        (40, 160, 3, "fused"),
+        (40, 160, 5, "fused"),
+        (12, 30, -1, "fused"),
+        (40, 160, 3, "lean"),
+        (40, 160, 4, "lean"),
+        (40, 160, 5, "lean"),
+    ],
+)
 def test_cycle_count_on_cuda_equals_sequential(
-    cuda: dyng.Resources, seq: dyng.Resources, n: int, m: int, max_length: int
+    cuda: dyng.Resources, seq: dyng.Resources, n: int, m: int, max_length: int, engine: str
 ) -> None:
     src, dst, _ = random_edges(7, n=n, m=m)
     graphs = {
@@ -148,13 +161,21 @@ def test_cycle_count_on_cuda_equals_sequential(
         )
         for r in (seq, cuda)
     }
-    hists = {b: dyng.cycle_count.compute(g, max_length=max_length) for b, g in graphs.items()}
+    hists = {
+        b: dyng.cycle_count.compute(g, max_length=max_length, cuda_engine=engine)
+        for b, g in graphs.items()
+    }
     assert np.array_equal(host(hists["cuda"].counts), host(hists["sequential"].counts))
     assert hists["cuda"].total == hists["sequential"].total > 0
-    b = dyng.EdgeBatch(insert=([0, 5, 9], [5, 9, 0]), delete=(src[:2], dst[:2]))
-    for k in graphs:
-        dyng.cycle_count.update(graphs[k], b, hists[k])
-    assert np.array_equal(host(hists["cuda"].counts), host(hists["sequential"].counts))
+    batches = [dyng.EdgeBatch(insert=([0, 5, 9], [5, 9, 0]), delete=(src[:2], dst[:2]))]
+    if max_length > 0:  # without a bound the sequential search of a denser graph takes long
+        for seed in range(3):
+            s, d, _ = random_edges(seed, n=n, m=60)
+            batches.append(dyng.EdgeBatch(insert=(s[:30], d[:30]), delete=(s[30:], d[30:])))
+    for b in batches:
+        st = {k: dyng.cycle_count.update(graphs[k], b, hists[k]) for k in graphs}
+        assert st["cuda"].engine_used == engine
+        assert np.array_equal(host(hists["cuda"].counts), host(hists["sequential"].counts))
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -298,19 +319,25 @@ def test_sssp_on_cuda_writes_mosps_bytes(
         assert st.invalidated == _invalidated(data, name, k)
 
 
+@pytest.mark.parametrize("engine", CYCLE_COUNT_ENGINES)
 def test_cycle_count_on_cuda_equals_the_originals_cuda_histograms(
-    data: Path, cuda: dyng.Resources
+    data: Path, cuda: dyng.Resources, engine: str
 ) -> None:
     from test_parity import _line
 
     root = data / "cycle_enum"
     jobs = (root / "counts" / "cases.txt").read_text().splitlines()
     checked = 0
+    too_long = []
     for i, job in enumerate(jobs):
         what, file, k, *rest = job.split()
         expected = (root / "counts" / f"c{i:02d}.cuda").read_text().splitlines()
         g = dyng.io.read_edge_list(root / file, properties="cycle_enum_compatible", resources=cuda)
-        h = dyng.cycle_count.compute(g, max_length=int(k))
+        longest = min(int(k), g.num_vertices) if int(k) > 0 else g.num_vertices
+        if engine == "lean" and longest > LEAN_MAX_LENGTH:
+            too_long.append(job)
+            continue
+        h = dyng.cycle_count.compute(g, max_length=int(k), cuda_engine=engine)
         if what == "count":
             assert _line("cuda", h.counts.tolist()) == expected[0], job
             checked += 1
@@ -322,10 +349,12 @@ def test_cycle_count_on_cuda_equals_the_originals_cuda_histograms(
             g, num_deletions=dels, num_insertions=ins, seed=seed, locality_window=window
         )
         st = dyng.cycle_count.update(g, b, h)
+        assert st.engine_used == engine, job
         assert f"deletions {st.deletions} insertions {st.insertions}" == expected[0], job
         assert _line("cuda_update", h.counts.tolist()) == expected[2], job
         checked += 1
-    assert checked == len(jobs) == 23
+    assert checked + len(too_long) == len(jobs) == 23
+    assert bool(too_long) == (engine == "lean")
 
 
 @pytest.mark.parametrize("case", [f"case_{i:03d}" for i in range(0, 80, 8)])
@@ -335,7 +364,8 @@ def test_cycle_count_random_cases_on_cuda(data: Path, cuda: dyng.Resources, case
     cases = data / "cycle_enum" / "cases"
     n, edges, batch = _read_case(cases / f"{case}.txt")
     expected = _expectations(cases / f"{case}.cuda")
-    for k in (2, 3, 4, 5, 6, 7, -1):
+    fused = [(k, "fused") for k in (2, 3, 4, 5, 6, 7, -1)]
+    for k, engine in [*fused, *((k, "lean") for k in range(2, LEAN_MAX_LENGTH + 1))]:
         g = dyng.Graph.from_edges(
             [u for u, _ in edges],
             [v for _, v in edges],
@@ -344,11 +374,11 @@ def test_cycle_count_random_cases_on_cuda(data: Path, cuda: dyng.Resources, case
             vertex_dtype="int32",
             resources=cuda,
         )
-        h = dyng.cycle_count.compute(g, max_length=k)
-        assert _hist_text(h.counts.tolist()) == expected[f"{k}/cuda_before"], k
-        dyng.cycle_count.update(g, batch, h)
+        h = dyng.cycle_count.compute(g, max_length=k, cuda_engine=engine)
+        assert _hist_text(h.counts.tolist()) == expected[f"{k}/cuda_before"], (k, engine)
+        assert dyng.cycle_count.update(g, batch, h).engine_used == engine
         key = f"{k}/cuda_" + ("update" if k > 0 else "after")
-        assert _hist_text(h.counts.tolist()) == expected[key], k
+        assert _hist_text(h.counts.tolist()) == expected[key], (k, engine)
 
 
 # -------------------------------------------------------------------------------------------------
