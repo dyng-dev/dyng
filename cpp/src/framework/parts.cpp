@@ -60,14 +60,6 @@ bool can_access_peer([[maybe_unused]] int device, [[maybe_unused]] int other) {
 #endif
 }
 
-std::vector<int> blocks_of(const resources& base, const std::vector<int>& devices) {
-  if (base.get_backend() == backend::cuda) {
-    return part_blocks(devices, query_cuda_device, can_access_peer);
-  }
-  return part_blocks(
-      devices, [&](int device) { return host_card(device, devices.size()); }, can_access_peer);
-}
-
 // ------------------------------------------------------------------------------------------------
 // The memory of the parts
 // ------------------------------------------------------------------------------------------------
@@ -84,8 +76,9 @@ void fill_device([[maybe_unused]] int device, [[maybe_unused]] stream_ref stream
 #endif
 }
 
-/// A memory resource that fills every allocation of another one on the stream of the allocation,
-/// before anyone gets the pointer.
+/// A memory resource that fills every allocation of another one. The fill of device memory is queued
+/// on the stream of the allocation, before all later work on that stream; other streams must wait
+/// for it (part_group::make_array).
 class poisoning_memory_resource {
  public:
   poisoning_memory_resource(memory_resource_ref upstream, unsigned char byte, int device)
@@ -144,11 +137,17 @@ class poisoning_memory_resource {
 
 #if DYNG_HAS_CUDA
 
-/// A pool on one card that kernels on other cards can read and write.
-class shared_memory_resource {
+/// A memory pool on one card: closed to other cards, or open to those that it is made with.
+class card_pool {
  public:
-  /// Creates the pool on `device` and opens it to `others`, which are other devices.
-  shared_memory_resource(int device, const std::vector<int>& others) : device_(device) {
+  /**
+   * @param[in] device    The card.
+   * @param[in] others    Other cards whose kernels may read and write the memory; may be empty.
+   * @param[in] make_room Called when the card has no memory for an allocation, which is then tried
+   *                      once more.
+   */
+  card_pool(int device, const std::vector<int>& others, std::function<void()> make_room)
+      : device_(device), make_room_(std::move(make_room)) {
     const scoped_device guard(device);
     cudaMemPoolProps props{};
     props.allocType = cudaMemAllocationTypePinned;
@@ -176,11 +175,11 @@ class shared_memory_resource {
       throw;
     }
   }
-  shared_memory_resource(const shared_memory_resource&) = delete;
-  shared_memory_resource& operator=(const shared_memory_resource&) = delete;
-  shared_memory_resource(shared_memory_resource&&) = delete;
-  shared_memory_resource& operator=(shared_memory_resource&&) = delete;
-  ~shared_memory_resource() {
+  card_pool(const card_pool&) = delete;
+  card_pool& operator=(const card_pool&) = delete;
+  card_pool(card_pool&&) = delete;
+  card_pool& operator=(card_pool&&) = delete;
+  ~card_pool() {
     DYNG_CUDA_TRY_NO_THROW(cudaMemPoolDestroy(pool_));
   }
 
@@ -192,8 +191,21 @@ class shared_memory_resource {
     const scoped_device guard(device_);
     note_allocation(bytes);  // invariant I9 (counts only with DYNG_DEBUG_BUDGETS)
     void* ptr = nullptr;
-    // Throws out_of_memory_error for cudaErrorMemoryAllocation.
-    DYNG_CUDA_TRY(cudaMallocFromPoolAsync(&ptr, bytes, pool_, native(stream)));
+    cudaError_t status = cudaMallocFromPoolAsync(&ptr, bytes, pool_, native(stream));
+    if (status == cudaErrorMemoryAllocation) {
+      (void)cudaGetLastError();
+      make_room_();
+      status = cudaMallocFromPoolAsync(&ptr, bytes, pool_, native(stream));
+    }
+    if (status == cudaErrorMemoryAllocation) {
+      (void)cudaGetLastError();
+      throw out_of_memory_error(concat_message("dyng: device allocation of ", bytes,
+                                               " bytes for a part on CUDA device ", device_,
+                                               " failed (", cudaGetErrorString(status), ")"));
+    }
+    if (status != cudaSuccess) {
+      throw_cuda_error(status, "cudaMallocFromPoolAsync", __FILE__, __LINE__);
+    }
     return ptr;
   }
   void deallocate(stream_ref stream, void* ptr, std::size_t /*bytes*/,
@@ -215,9 +227,27 @@ class shared_memory_resource {
   }
   void deallocate_sync(void* ptr, std::size_t bytes, std::size_t alignment) noexcept {
     deallocate(stream_ref{}, ptr, bytes, alignment);
+    try {
+      cuda_synchronize(device_, stream_ref{});
+    } catch (...) {
+      // A sticky error of the context; the next checked call reports it.
+    }
   }
   [[nodiscard]] memory_space space() const noexcept {
     return memory_space::device;
+  }
+
+  /// What the pool holds: in use, and freed but kept.
+  [[nodiscard]] std::size_t held_bytes() const {
+    const scoped_device guard(device_);
+    std::uint64_t bytes = 0;
+    DYNG_CUDA_TRY(cudaMemPoolGetAttribute(pool_, cudaMemPoolAttrReservedMemCurrent, &bytes));
+    return static_cast<std::size_t>(bytes);
+  }
+  /// Gives the memory that is not in use back to the card.
+  void trim() {
+    const scoped_device guard(device_);
+    DYNG_CUDA_TRY(cudaMemPoolTrimTo(pool_, 0));
   }
 
  private:
@@ -226,6 +256,7 @@ class shared_memory_resource {
   }
 
   int device_;
+  std::function<void()> make_room_;
   cudaMemPool_t pool_ = nullptr;
 };
 
@@ -268,6 +299,14 @@ std::optional<unsigned char> fill_byte(part_poison poison) {
 }
 
 }  // namespace
+
+std::vector<int> part_blocks(const resources& base, const std::vector<int>& devices) {
+  if (base.get_backend() == backend::cuda) {
+    return part_blocks(devices, query_cuda_device, can_access_peer);
+  }
+  return part_blocks(
+      devices, [&](int device) { return host_card(device, devices.size()); }, can_access_peer);
+}
 
 std::vector<int> part_blocks(const std::vector<int>& devices,
                              const std::function<cuda_device_properties(int)>& card,
@@ -324,7 +363,7 @@ std::vector<int> part_blocks(const std::vector<int>& devices,
 struct part_group::part_state {
 #if DYNG_HAS_CUDA
   std::optional<part_stream> stream;
-  std::optional<cuda_async_memory_resource> pool;  ///< private: closed to other cards
+  std::optional<card_pool> pool;  ///< private: closed to other cards
 #endif
   std::optional<poisoning_memory_resource> poisoned;           ///< around the private memory
   memory_resource_ref shared{default_host_memory_resource()};  ///< of arrays that others reach
@@ -335,7 +374,7 @@ struct part_group::part_state {
 /// The memory that the parts on one card share with other cards.
 struct shared_state {
 #if DYNG_HAS_CUDA
-  std::optional<shared_memory_resource> pool;
+  std::optional<card_pool> pool;
 #endif
   std::optional<poisoning_memory_resource> poisoned;
 };
@@ -347,15 +386,40 @@ struct part_group::group_state {
   std::vector<std::string> arrays;     ///< the name of every array made so far
   std::map<int, shared_state> shared;  ///< device -> memory; outlives the parts
   std::array<part_state, max_parts> parts;
+
+  /// Waits for the parts on a card and gives what its pools do not use back to it. Also called while
+  /// the group is made, when some parts have nothing yet.
+  void make_room([[maybe_unused]] int device) {
+#if DYNG_HAS_CUDA
+    // Memory whose release is queued behind a kernel is still in use.
+    for (std::size_t part = 0; part < devices.size(); ++part) {
+      if (devices[part] == device && parts[part].res.has_value()) {
+        parts[part].res->synchronize();
+      }
+    }
+    for (std::size_t part = 0; part < devices.size(); ++part) {
+      if (devices[part] == device && parts[part].pool.has_value()) {
+        parts[part].pool->trim();
+      }
+    }
+    if (const auto open = shared.find(device); open != shared.end() && open->second.pool) {
+      open->second.pool->trim();
+    }
+#endif
+  }
 };
 
 part_group::part_group(const resources& base, std::vector<int> devices, part_options options)
     : state_(std::make_unique<group_state>()) {
-  state_->blocks = blocks_of(base, devices);  // every refusal
+  state_->blocks = part_blocks(base, devices);  // every refusal
   state_->devices = std::move(devices);
   state_->options = options;
   const std::optional<unsigned char> byte = fill_byte(options.poison);
   const bool on_cuda = base.get_backend() == backend::cuda;
+  // The pools end with the state, so they can refer to it.
+  [[maybe_unused]] const auto make_room = [state = state_.get()](int device) {
+    return [state, device] { state->make_room(device); };
+  };
 
   for (const int device : state_->devices) {
     if (state_->shared.count(device) != 0) {
@@ -369,7 +433,7 @@ part_group::part_group(const resources& base, std::vector<int> devices, part_opt
       std::sort(others.begin(), others.end());
       others.erase(std::unique(others.begin(), others.end()), others.end());
       others.erase(std::find(others.begin(), others.end(), device));
-      memory = shared.pool.emplace(device, others);
+      memory = shared.pool.emplace(device, others, make_room(device));
     }
 #endif
     if (byte.has_value()) {
@@ -389,7 +453,7 @@ part_group::part_group(const resources& base, std::vector<int> devices, part_opt
     if (on_cuda) {
       const int device = state_->devices[static_cast<std::size_t>(part)];
       state.stream.emplace(device);
-      memory = state.pool.emplace(device);
+      memory = state.pool.emplace(device, std::vector<int>{}, make_room(device));
       state.res.emplace(resources::cuda(device, state.stream->get(), base.num_threads()));
     }
 #endif
@@ -442,6 +506,38 @@ const resources& part_group::res(int part) const {
 memory_resource_ref part_group::memory(int part, part_access access) const {
   return access == part_access::own ? res(part).memory()
                                     : state_->parts[static_cast<std::size_t>(part)].shared;
+}
+
+void part_group::poison_scratch() const noexcept {
+  if (state_->options.poison == part_poison::off) {
+    return;
+  }
+  for (std::size_t part = 0; part < state_->devices.size(); ++part) {
+    state_->parts[part].res->release_workspaces();
+  }
+}
+
+std::size_t part_group::held_bytes(int device) const {
+  const auto shared = state_->shared.find(device);
+  DYNG_EXPECTS(shared != state_->shared.end(), "no part is on device ", device);
+  std::size_t bytes = 0;
+#if DYNG_HAS_CUDA
+  if (shared->second.pool.has_value()) {
+    bytes += shared->second.pool->held_bytes();
+  }
+  for (std::size_t part = 0; part < state_->devices.size(); ++part) {
+    if (state_->devices[part] == device && state_->parts[part].pool.has_value()) {
+      bytes += state_->parts[part].pool->held_bytes();
+    }
+  }
+#endif
+  return bytes;
+}
+
+void part_group::trim_memory() {
+  for (const auto& [device, shared] : state_->shared) {
+    state_->make_room(device);
+  }
 }
 
 std::int32_t part_group::add_array(std::string name) {
@@ -521,6 +617,14 @@ void part_group::synchronize() const {
   }
   if (first != nullptr) {
     std::rethrow_exception(first);
+  }
+}
+
+void part_group::wait_for_pieces(const std::vector<std::size_t>& size_per_part) const {
+  for (int part = 0; part < num_parts(); ++part) {
+    if (size_per_part[static_cast<std::size_t>(part)] > 0) {
+      res(part).synchronize();
+    }
   }
 }
 

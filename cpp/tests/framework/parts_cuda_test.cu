@@ -2,13 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file parts_cuda_test.cu
- * @brief The parts of a run (framework/parts.hpp) on cards: their streams, blocks and memory, the
- *        poison, the accesses of parts_test.cpp in kernels, the report and
+ * @brief The parts of a run (framework/parts.hpp) on cards: their streams, blocks and memory, what
+ *        an array waits for, the poison, the accesses of parts_test.cpp in kernels, the report and
  *        the counters, and kernels that wait: for a word of the host, and those of p = 1, 2, 4 and 8
  *        parts for each other. The tests with parts on two cards skip if only one is visible
  *        (parts_support.hpp).
  */
+#include "core/resources_access.hpp"
 #include "framework/parts_support.hpp"
+#include "framework/scratch_buffer.hpp"
+#include "framework/workspace.hpp"
 #include "operators/cuda_execution.cuh"
 #include "support/test_seeds.hpp"
 #include "util/cuda_check.hpp"
@@ -105,6 +108,14 @@ struct store_all {
   }
 };
 
+/// A workspace as the engines keep them between two runs.
+struct kept_copies final : dyng::detail::pooled_workspace {
+  dyng::detail::scratch_buffer<std::uint32_t> values;
+  [[nodiscard]] std::size_t bytes() const noexcept override {
+    return values.bytes();
+  }
+};
+
 /// Counts through the report, one call per thread.
 struct count_work {
   framework::part_report* report;
@@ -136,6 +147,15 @@ void queue_slow_copy(const dyng::resources& res, const std::uint32_t* from, std:
   const scoped_device guard(res.device());
   slow_copy_kernel<<<1, 256, 0, native(res)>>>(from, to, n, a_while);
   DYNG_CUDA_TRY(cudaGetLastError());
+}
+
+/// Waits until the host writes the flag, and reports what it saw last. Both words lie in host memory.
+__global__ void wait_for_host_kernel(const std::uint32_t* flag, std::uint32_t* seen,
+                                     long long limit) {
+  dyng::test::cycle_count waited(clock64());
+  while (framework::load_word_now(flag) == 0 && waited.read(clock64()) < limit) {
+  }
+  *seen = framework::load_word_now(flag);
 }
 
 /// Waits for a word through a view, and reports the last value that it saw. The loop ends after a
@@ -585,6 +605,109 @@ TEST(PartsOnCards, AnArrayEndsAfterItsReaders) {
 TEST(PartsOnTwoCards, AnArrayEndsAfterItsReaders) {
   DYNG_NEED_CARDS(2);
   expect_arrays_end_after_their_readers({0, 1});
+}
+
+/// A kernel of part 1 runs until the host lets it go. Meanwhile the host makes and ends arrays that
+/// need not wait for it: `own` arrays, and one that part 1 has no piece of. If one of them waited, the
+/// kernel would run into its limit and never see the flag.
+void expect_arrays_do_not_wait_for_strangers(const std::vector<int>& devices) {
+  constexpr std::size_t n = 1 << 16;
+  constexpr long long limit = 6'000'000'000;  // about 3.5 s
+  auto group = make_group(devices);
+  std::uint32_t* words = nullptr;  // the flag, and what the kernel saw
+  DYNG_CUDA_TRY(cudaHostAlloc(&words, 2 * sizeof(std::uint32_t), cudaHostAllocPortable));
+  words[0] = 0;
+  words[1] = 0;
+  {
+    const scoped_device guard(group.device(1));
+    wait_for_host_kernel<<<1, 1, 0, native(group.res(1))>>>(words, words + 1, limit);
+    DYNG_CUDA_TRY(cudaGetLastError());
+  }
+  {
+    auto scratch =
+        group.make_array<std::uint32_t>("scratch", part_access::own, same_size(devices, n));
+    scratch = group.make_array<std::uint32_t>("again", part_access::own, same_size(devices, n));
+  }
+  auto inbox = group.make_array<std::uint32_t>("inbox", part_access::peers_write, {n, 0});
+  framework::store_word_now(words, 1U);
+  group.synchronize();
+  EXPECT_EQ(framework::load_word_now(words + 1), 1U) << "the host waited for the kernel of part 1";
+  DYNG_CUDA_TRY(cudaFreeHost(words));
+}
+
+TEST(PartsOnCards, ArraysDoNotWaitForStrangers) {
+  DYNG_NEED_CARDS(1);
+  expect_arrays_do_not_wait_for_strangers({0, 0});
+}
+
+TEST(PartsOnTwoCards, ArraysDoNotWaitForStrangers) {
+  DYNG_NEED_CARDS(2);
+  expect_arrays_do_not_wait_for_strangers({0, 1});
+}
+
+/// Three blocks of this size, one in each pool, are far more than what the pools hold for the small
+/// arrays of a group: the driver gives a pool 32 MB at a time.
+constexpr std::size_t large_block = std::size_t{100} << 20;
+constexpr std::size_t small_arrays = std::size_t{150} << 20;
+
+/// Makes and ends arrays in the three pools of card 0: of part 0, of part 1 and the shared one.
+void use_all_pools(part_group& group, std::size_t bytes) {
+  for (const int part : {0, 1}) {
+    const dyng::buffer<unsigned char> scratch(group.res(part), bytes);
+  }
+  auto inbox = group.make_array<unsigned char>("inbox", part_access::peers_write, {bytes, 0});
+}
+
+TEST(PartsOnCards, FreedMemoryStaysInItsPoolUntilItIsTrimmed) {
+  DYNG_NEED_CARDS(1);
+  auto group = make_group({0, 0}, part_poison::off);
+  EXPECT_LT(group.held_bytes(0), small_arrays);
+  use_all_pools(group, large_block);
+  EXPECT_GE(group.held_bytes(0), 3 * large_block) << "no pool uses the memory of another one";
+  auto kept = group.make_array<std::uint32_t>("kept", part_access::peers_read, {1000, 1000});
+  cuda_exec(group.res(0)).for_each(1000, count_from{kept.own(0).data(), 7});
+  group.trim_memory();
+  EXPECT_LT(group.held_bytes(0), small_arrays);
+  EXPECT_EQ(dyng::to_vector(group.res(0), kept.own(0)).back(), 1006U) << "memory in use stays";
+  EXPECT_THROW((void)group.held_bytes(1), dyng::invalid_argument_error) << "no part is on card 1";
+}
+
+// The driver refuses this size on every card. The pools must have given back what they do not use
+// before the call gives up. (The suite whose failed CUDA calls ci/gpu_local.sh does not count.)
+TEST(CudaApiErrors, AnArrayThatDoesNotFitTrimsAllPoolsFirst) {
+  DYNG_NEED_CARDS(1);
+  constexpr std::size_t too_much = std::size_t{1} << 40;
+  auto group = make_group({0, 0});
+  for (const part_access access : {part_access::own, part_access::peers_write}) {
+    SCOPED_TRACE(static_cast<int>(access));
+    use_all_pools(group, large_block);
+    ASSERT_GE(group.held_bytes(0), 3 * large_block);
+    EXPECT_THROW((void)group.make_array<unsigned char>("huge", access, {too_much, 0}),
+                 dyng::out_of_memory_error);
+    EXPECT_LT(group.held_bytes(0), small_arrays);
+  }
+  use_all_pools(group, 1000);  // the group goes on
+}
+
+/// The workspace of a part is new memory again after poison_scratch(), as in parts_test.cpp.
+TEST(PartsOnCards, PoisonScratchReachesTheWorkspaces) {
+  DYNG_NEED_CARDS(1);
+  constexpr std::size_t n = 1000;
+  auto group = make_group({0, 0});
+  const std::vector<std::uint32_t> filled(n, 0xA5A5A5A5U);
+  for (int run = 0; run < 3; ++run) {
+    for (int part = 0; part < 2; ++part) {
+      const dyng::resources& res = group.res(part);
+      auto lease = dyng::detail::resources_access::workspaces(res).acquire<kept_copies>(res);
+      std::uint32_t* const values = lease->values.reserve(res, n);
+      EXPECT_EQ(dyng::to_vector(res, dyng::array_view<std::uint32_t>(
+                                         values, n, dyng::memory_space::device, res.device())),
+                filled)
+          << "part " << part << ", run " << run;
+      cuda_exec(res).for_each(static_cast<std::int64_t>(n), count_from{values, 1});
+    }
+    group.poison_scratch();
+  }
 }
 
 /// A kernel waits for a word that the host writes only when the kernel has said that it runs. A load

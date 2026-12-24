@@ -15,17 +15,37 @@
  * kernels with `blocks(part)` blocks of `part_block_size` threads: the multiprocessors of its card
  * divided by the parts on that card. With more blocks a later part never starts.
  *
- * **Two pools.** Everything allocated through `res(part)`, and every array with `part_access::own`,
- * comes from a pool of the part that is closed to other cards: a kernel on another card that reads
- * it ends with cudaErrorIllegalAddress. Arrays with `peers_read` and `peers_write` come from a
- * second pool per card that is open to the other cards of the group (cudaMemPoolSetAccess;
- * cudaDeviceEnablePeerAccess does not open a pool). Parts on one card share its address space, so
+ * **Two kinds of pools.** Everything allocated through `res(part)`, and every array with
+ * `part_access::own`, comes from a pool of the part that is closed to other cards: a kernel on
+ * another card that reads it ends with cudaErrorIllegalAddress. Arrays with `peers_read` and
+ * `peers_write` come from a second pool per card that is open to the other cards of the group
+ * (cudaMemPoolSetAccess; cudaDeviceEnablePeerAccess does not open a pool). It is open for loads and
+ * for stores, whichever of the two an array declares. Parts on one card share its address space, so
  * between them neither pool is closed.
  *
- * **Poison.** With `part_options::poison` every allocation of both pools is filled before anyone
- * gets the pointer, so a value that a part never got is not there by luck. Two fills are needed: the
- * pattern is found by the checked views (framework/part_access.cuh), and a result that differs
- * between the pattern and zeros depends on memory that nobody wrote.
+ * Freed memory stays in its pool and is not used for another one. So a card holds the sum of the
+ * peaks of its pools, one per part on it and the shared one, and not the peak of their sum:
+ * `held_bytes()` tells how much, `trim_memory()` gives back what is unused. An allocation that the
+ * card has no memory for does that by itself, once, before it throws out_of_memory_error.
+ *
+ * **Poison.** With `part_options::poison` every allocation of both pools is filled, so a value that a
+ * part never got is not there by luck. The fill is queued on the stream of the allocation before the
+ * pointer is returned, so it comes before all later work on that stream; make_array() also waits for
+ * it if other parts may use the array. Two fills are needed: the pattern is found by the checked views
+ * (framework/part_access.cuh), and a result that differs between the pattern and zeros depends on
+ * memory that nobody wrote.
+ *
+ * Only new memory is filled. The workspaces that `res(part)` keeps for the next run (ADR 0015) hold
+ * the values of the run before, and a value that nobody sent this time then looks sent:
+ * `poison_scratch()` between two updates lets go of them. An array that an engine keeps over its
+ * updates is the engine's to look after: it puts the poison back where a value is no longer valid.
+ *
+ * **When to make arrays.** When a graph is built or grows, not during an update and never while a
+ * kernel of any part runs that waits for another part. make_array() waits for the streams on which it
+ * allocated, and the end of an array for all parts, if others may use the array; if the kernel then
+ * waits for a part that this host thread has yet to start, both wait until the kernel's time limit.
+ * `own` arrays wait for nothing, and neither do buffers of `res(part)`, which are the place for
+ * scratch.
  *
  * **Host backends.** The device of every part is 0, there are no streams and the pools are host
  * memory, so the logic runs without a GPU.
@@ -108,6 +128,15 @@ struct part_violation {
                                            const std::function<cuda_device_properties(int)>& card,
                                            const std::function<bool(int, int)>& can_access);
 
+/**
+ * @brief part_blocks() with the cards of this machine: what a part_group asks before it allocates.
+ * @param[in] base    The backend.
+ * @param[in] devices The device of each part.
+ * @return The blocks of each part; 1 on a host backend.
+ * @throws invalid_argument_error, not_supported_error as above.
+ */
+[[nodiscard]] std::vector<int> part_blocks(const resources& base, const std::vector<int>& devices);
+
 template <typename value_t>
 class part_array;
 
@@ -153,14 +182,39 @@ class part_group {
    * @param[in] name          The name that a violation is reported with.
    * @param[in] access        What the other parts may do with a piece.
    * @param[in] size_per_part The number of entries of each part's piece.
-   * @return The array, usable by every part: the call waits for the streams that filled it.
+   * @return The array. Every part may use it at once as `access` allows.
    * @throws invalid_argument_error if there is not one size per part.
    * @throws out_of_memory_error, cuda_error if the allocation fails.
-   * @sync
+   * @sync If other parts may use the array: waits for the stream of every part whose piece is not
+   *       empty. An `own` array waits for nothing.
    */
   template <typename value_t>
   [[nodiscard]] part_array<value_t> make_array(std::string name, part_access access,
                                                const std::vector<std::size_t>& size_per_part);
+
+  /**
+   * @brief Let go of the workspaces that the parts keep, so that the next run gets new memory, which
+   *        the poison fills. For the time between two updates; without poison it does nothing.
+   * @sync Waits for the last use of each workspace.
+   */
+  void poison_scratch() const noexcept;
+
+  /**
+   * @brief The device memory that the pools of the group hold: what is in use and what was freed and
+   *        stays in a pool.
+   * @param[in] device A device of the group.
+   * @return Bytes; 0 on the host, where there are no pools.
+   * @throws invalid_argument_error if no part is on the device.
+   * @throws cuda_error             if the runtime reports an error.
+   */
+  [[nodiscard]] std::size_t held_bytes(int device) const;
+
+  /**
+   * @brief Give the unused memory of all pools back to the cards.
+   * @throws cuda_error if a kernel of a part failed.
+   * @sync Waits for all parts: memory whose release is still queued is not unused.
+   */
+  void trim_memory();
 
   /**
    * @brief Where the kernels of a part count and report.
@@ -212,6 +266,8 @@ class part_group {
   [[nodiscard]] memory_resource_ref memory(int part, part_access access) const;
   /// The number of a new array; its name outlives it.
   [[nodiscard]] std::int32_t add_array(std::string name);
+  /// Waits for the streams of the parts whose piece of a new array is not empty.
+  void wait_for_pieces(const std::vector<std::size_t>& size_per_part) const;
   /// synchronize() for destructors: errors are logged.
   void wait_noexcept() const noexcept;
   /// The reports of all parts, read back.
@@ -223,8 +279,9 @@ class part_group {
 /**
  * @brief An array with a piece in the memory of every part. It ends before its group.
  *
- * Its end waits for all parts: the memory of a piece is released in the order of its owner's stream,
- * and that stream does not know whether a kernel of another part still uses the piece.
+ * The memory of a piece is released in the order of its owner's stream. That stream does not know
+ * whether a kernel of another part still uses the piece, so the end of an array that others may use
+ * waits for all parts.
  * @tparam value_t Entry type: trivially copyable; a checked view also needs one without padding.
  */
 template <typename value_t>
@@ -242,7 +299,7 @@ class part_array {
         pieces_(std::move(other.pieces_)) {}
   /// @brief End this array and take over another. @param[in,out] other The array; left without one.
   /// @return *this.
-  /// @sync Waits for all parts of the group of this array.
+  /// @sync If other parts may use this array: waits for all parts of its group.
   part_array& operator=(part_array&& other) noexcept {
     if (this != &other) {
       release();
@@ -253,7 +310,7 @@ class part_array {
     }
     return *this;
   }
-  /// @brief Release the memory. @sync Waits for all parts.
+  /// @brief Release the memory. @sync If other parts may use the array: waits for all parts.
   ~part_array() {
     release();
   }
@@ -334,7 +391,9 @@ class part_array {
 
   void release() noexcept {
     if (group_ != nullptr) {
-      group_->wait_noexcept();
+      if (access_ != part_access::own) {
+        group_->wait_noexcept();
+      }
       pieces_.clear();
       group_ = nullptr;
     }
@@ -359,7 +418,9 @@ part_array<value_t> part_group::make_array(std::string name, part_access access,
   }
   // The allocation and its fill are ordered on the owner's stream only. Without the wait the fill
   // could run after another part wrote into the array.
-  synchronize();
+  if (access != part_access::own) {
+    wait_for_pieces(size_per_part);
+  }
   return part_array<value_t>(*this, add_array(std::move(name)), access, std::move(pieces));
 }
 

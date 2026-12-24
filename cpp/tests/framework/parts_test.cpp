@@ -12,7 +12,10 @@
  */
 #include "framework/parts.hpp"
 
+#include "core/resources_access.hpp"
 #include "framework/parts_support.hpp"
+#include "framework/scratch_buffer.hpp"
+#include "framework/workspace.hpp"
 #include "support/gtest_helpers.hpp"
 #include "support/test_seeds.hpp"
 
@@ -24,6 +27,7 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -461,6 +465,54 @@ TEST_P(PartGroup, PoisonFillsEveryAllocation) {
 TEST_P(PartGroup, WithoutPoisonTheMemoryIsTheOneOfARelease) {
   part_group group(base_, {0});
   EXPECT_EQ(group.res(0).memory(), dyng::memory_resource_ref(dyng::default_host_memory_resource()));
+}
+
+/// A workspace as the engines keep them between two runs.
+struct kept_copies final : dyng::detail::pooled_workspace {
+  dyng::detail::scratch_buffer<std::uint32_t> values;
+  [[nodiscard]] std::size_t bytes() const noexcept override {
+    return values.bytes();
+  }
+};
+
+/// Leases the workspace of a part, returns the first value that it finds and writes one.
+std::uint32_t find_and_write(const dyng::resources& res, std::uint32_t value) {
+  auto lease = dyng::detail::resources_access::workspaces(res).acquire<kept_copies>(res);
+  std::uint32_t* const values = lease->values.reserve(res, 100);
+  const std::uint32_t found = values[0];
+  values[0] = value;
+  return found;
+}
+
+TEST_P(PartGroup, PoisonScratchReachesTheWorkspacesOfTheLastRun) {
+  for (const auto& [poison, fill] :
+       {std::pair{part_poison::pattern, pattern_word}, std::pair{part_poison::zero, 0U}}) {
+    part_group group(base_, {0, 0}, poisoned(poison));
+    for (int part = 0; part < 2; ++part) {
+      const dyng::resources& res = group.res(part);
+      EXPECT_EQ(find_and_write(res, 1003), fill) << "new memory";
+      EXPECT_EQ(find_and_write(res, 1004), 1003U)
+          << "a workspace that is leased again holds the values of the run before";
+    }
+    group.poison_scratch();
+    for (int part = 0; part < 2; ++part) {
+      EXPECT_EQ(find_and_write(group.res(part), 1005), fill) << "part " << part;
+    }
+  }
+  // Without poison nothing is done: a release keeps its workspaces.
+  part_group group(base_, {0});
+  (void)find_and_write(group.res(0), 1006);
+  group.poison_scratch();
+  EXPECT_EQ(find_and_write(group.res(0), 1007), 1006U);
+}
+
+TEST_P(PartGroup, AHostHasNoPools) {
+  part_group group(base_, {0, 0});
+  EXPECT_EQ(group.held_bytes(0), 0U);
+  EXPECT_THROW((void)group.held_bytes(1), dyng::invalid_argument_error);
+  group.trim_memory();
+  EXPECT_EQ(framework::part_blocks(base_, {0, 0, 0}), std::vector<int>(3, 1));
+  EXPECT_THROW((void)framework::part_blocks(base_, {0, 1}), dyng::invalid_argument_error);
 }
 
 TEST_P(PartGroup, APieceHasTheSizeOfItsPart) {
