@@ -11,7 +11,8 @@
  * Usage (the original's flags and their aliases):
  *   dyng-compat-cycle-enum --input <path> [--backend sequential|openmp|cuda] [--openmp-threads t]
  *       [--cuda-device d] [--cuda-scheduler naive|work-queue] [--cuda-work-items
- *       auto|roots|edges|two-hop] [--report-timing] [--max-cycle-length k] [--task count|update]
+ *       auto|roots|edges|two-hop] [--cuda-engine automatic|fused|operators|lean]
+ *       [--report-timing] [--max-cycle-length k] [--task count|update]
  *       [--deletes d --inserts i --batch-seed s [--batch-locality w]] [--compare-recompute]
  *       [--timing <csv>] [--write-batch <path>] [--scope original|resident]
  *       [--edge-type int32|int64] [--chain n]
@@ -55,6 +56,13 @@
  * chain_ms=<ms of each update, comma separated> and chain_match=<yes|no> (the final histogram
  * against an untimed recompute with the same backend). It measures the resident graph across
  * batches (PLAN 6.4.3): the updates after the first read a graph that a device apply produced.
+ * `--cuda-engine <automatic|fused|operators|lean>` (dynG; cuda only, an error on the other
+ * backends) sets options::cuda_engine, the engine of the update. The static count is the same with
+ * every engine, so a count task only checks that the engine is accepted. When the option is given,
+ * an update task also prints `engine_used=<name>` on standard error, the engine that ran
+ * (stats::engine_used; one name per update with --chain, comma separated). Without the option the
+ * output does not change. An engine that cannot do the task (operators; lean with a bound above 5
+ * vertices) ends the program with status 1 and the library's message.
  *
  * dynG additions: --timing <csv> writes the profiler stages (kind,name,value); --write-batch <path>
  * (update task) writes the generated batch before the update, one change per line ("- u v" for
@@ -75,6 +83,7 @@
 #include <dyng/core/error.hpp>
 #include <dyng/core/profiler.hpp>
 #include <dyng/core/resources.hpp>
+#include <dyng/core/types.hpp>
 #include <dyng/cycle_count.hpp>
 #include <dyng/generators/legacy.hpp>
 #include <dyng/graph/graph.hpp>
@@ -121,6 +130,7 @@ struct cli_config {
   std::string write_batch;
   dyng::cycle_count::cuda_scheduler scheduler = dyng::cycle_count::cuda_scheduler::work_queue;
   dyng::cycle_count::cuda_work_items work_items = dyng::cycle_count::cuda_work_items::automatic;
+  std::optional<dyng::engine> cuda_engine;  // --cuda-engine (empty: the library's default)
   std::string scope = "original";
   std::string edge_type;  // empty: int32 on cuda, int64 otherwise
   std::size_t chain = 1;  // chained updates (--chain; 1: the original's single update)
@@ -137,6 +147,8 @@ void print_usage(std::ostream& out) {
       << "  --cuda-device <non-negative integer>\n"
       << "  --cuda-scheduler <naive|work-queue>\n"
       << "  --cuda-work-items <auto|roots|edges|two-hop>  (work-queue items)\n"
+      << "  --cuda-engine <automatic|fused|operators|lean>  (dynG, cuda: the engine of the\n"
+      << "                 update, default automatic; prints engine_used=<name> to stderr)\n"
       << "  --task <count|update>\n"
       << "  --deletes <count>  --inserts <count>  (update task)\n"
       << "  --batch-seed <integer>  --batch-locality <window>  (update task)\n"
@@ -203,6 +215,16 @@ std::optional<std::string> parse_execution(std::string_view value) {
   }
   if (value == "cuda" || value == "gpu") {
     return "cuda";
+  }
+  return std::nullopt;
+}
+
+std::optional<dyng::engine> parse_engine(std::string_view value) {
+  for (const dyng::engine e : {dyng::engine::automatic, dyng::engine::fused,
+                               dyng::engine::operators, dyng::engine::lean}) {
+    if (value == dyng::to_string(e)) {
+      return e;
+    }
   }
   return std::nullopt;
 }
@@ -316,6 +338,17 @@ std::optional<cli_config> parse_args(int argc, char** argv, std::ostream& err) {
         config.work_items = items::two_hop;
       } else {
         err << "unknown cuda work items: " << *value << '\n';
+        return std::nullopt;
+      }
+    } else if (option == "--cuda-engine") {
+      const auto value = take();
+      if (!value) {
+        return std::nullopt;
+      }
+      config.cuda_engine = parse_engine(*value);
+      if (!config.cuda_engine) {
+        err << "--cuda-engine: expected automatic, fused, operators or lean, got " << *value
+            << '\n';
         return std::nullopt;
       }
     } else if (option == "--task") {
@@ -453,6 +486,8 @@ std::optional<cli_config> parse_args(int argc, char** argv, std::ostream& err) {
     if (!config.max_cycle_length) {
       errors.emplace_back("cuda backend requires --max-cycle-length for bounded device stacks");
     }
+  } else if (config.cuda_engine) {
+    errors.emplace_back("--cuda-engine needs --backend cuda");
   }
   if (config.backend == "openmp") {
     if (config.algorithm == "brute-force") {
@@ -571,6 +606,9 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
                        : -1;
   opt.scheduler = config.scheduler;
   opt.work_items = config.work_items;
+  if (config.cuda_engine) {
+    opt.cuda_engine = *config.cuda_engine;
+  }
   const bool resident = cuda && config.scope == "resident";
 
   auto t = clock_type::now();
@@ -592,6 +630,7 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
   double update_device_ms = 0.0;
   std::vector<double> chain_ms;
   std::string chain_match;
+  std::string engines;  // --cuda-engine: the engine that ran in each update
   if (config.task == task_kind::count) {
     if (resident) {
       // Upload the graph (untimed) with the lightest count there is: 2-cycles, one root per
@@ -656,7 +695,7 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
     std::cerr << "deletions=" << batch.num_deletions() << " insertions=" << batch.num_insertions()
               << '\n';
     std::cerr << "update_seconds=" << update_ms / 1000.0 << '\n';
-    (void)st;
+    engines = dyng::to_string(st.engine_used);
     if (config.compare_recompute) {
       t = clock_type::now();
       const dyng::cycle_count::result recomputed = dyng::cycle_count::compute(res, g, opt);
@@ -673,8 +712,11 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
       chain_ms.push_back(update_ms);
       for (const auto& next : chained) {
         t = clock_type::now();
-        (void)dyng::cycle_count::update(timed, g, next.view(), r);
+        const dyng::cycle_count::stats next_st =
+            dyng::cycle_count::update(timed, g, next.view(), r);
         chain_ms.push_back(ms_since(t));
+        engines += ',';
+        engines += dyng::to_string(next_st.engine_used);
       }
       const dyng::cycle_count::result recomputed = dyng::cycle_count::compute(res, g, opt);
       const auto a = r.counts();
@@ -683,6 +725,9 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
                             std::vector<std::uint64_t>(b.begin(), b.end())
                         ? "yes"
                         : "no";
+    }
+    if (config.cuda_engine) {
+      std::cerr << "engine_used=" << engines << '\n';
     }
   }
   std::cout << histogram;
