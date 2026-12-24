@@ -6,7 +6,7 @@
  *        histograms of its sequential Johnson and OpenMP counter and of
  *        update_static_histogram[_openmp], bit for bit, on both host backends; and of its CUDA
  *        backend (every scheduler and kind of work item, update_static_histogram_cuda) on cuda,
- *        there also with the lean engine up to its longest length.
+ *        there also with the lean engine up to its longest length, by walks and by a scan.
  *
  * The expectations come from the pinned original (parity/fixtures/cycle_enum/
  * make_cycle_enum_fixtures.sh, the exporter's `counts`, `count-file` and `update-file` commands):
@@ -16,7 +16,7 @@
  *     generator fixture graphs (read with io::read_edge_list, batches from
  *     generators::legacy::cycle_enum_batch).
  */
-#include "algorithms/cycle_count/lean_engine.hpp"
+#include "algorithms/cycle_count/problem.hpp"
 #include "graph/graph_impl.hpp"
 #include "support/cycle_count_support.hpp"
 #include "support/cycle_enum_text.hpp"
@@ -69,6 +69,16 @@ cycle_count::options lean(int k) {
   cycle_count::options opt = bound(k);
   opt.cuda_engine = dyng::engine::lean;
   return opt;
+}
+
+/// The paths of the lean engine; on these graphs its own choice is to walk.
+constexpr dyng::detail::cycle_count_lean_path lean_paths[] = {
+    dyng::detail::cycle_count_lean_path::automatic, dyng::detail::cycle_count_lean_path::scan,
+    dyng::detail::cycle_count_lean_path::scan_per_pass};
+
+/// Lets the lean engine take a path.
+void take(cycle_count::result& r, dyng::detail::cycle_count_lean_path path) {
+  dyng::detail::cycle_count_access::state(r).lean_knobs.path = path;
 }
 
 /// The CUDA schedulers of the original, by the suffix of the exporter's line names.
@@ -181,12 +191,15 @@ TEST_P(CycleCountFixtures, RandomCasesEqualTheOriginal) {
       EXPECT_EQ(cc_text(cc_counts(cycle_count::compute(res_, g, bound(k)))),
                 expected.at(key + "after"));
       if (GetParam() == backend::cuda && k > 0 && k <= dyng::detail::cycle_count_lean_max_length) {
-        graph_u32 g32 = dyng::test::cc_graph<graph_u32>(res_, c.n, edges);
-        cycle_count::result r32 = cycle_count::compute(res_, g32, lean(k));
-        EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "before"));
-        const cycle_count::stats st = cycle_count::update(res_, g32, batch.view(), r32);
-        EXPECT_EQ(st.engine_used, dyng::engine::lean);
-        EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "update"));
+        for (const auto path : lean_paths) {
+          graph_u32 g32 = dyng::test::cc_graph<graph_u32>(res_, c.n, edges);
+          cycle_count::result r32 = cycle_count::compute(res_, g32, lean(k));
+          take(r32, path);
+          EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "before"));
+          const cycle_count::stats st = cycle_count::update(res_, g32, batch.view(), r32);
+          EXPECT_EQ(st.engine_used, dyng::engine::lean);
+          EXPECT_EQ(cc_text(cc_counts(r32)), expected.at(key + "update"));
+        }
       }
     }
   }
@@ -248,11 +261,14 @@ TEST_P(CycleCountFixtures, FixtureGraphsEqualTheOriginal) {
     if (cuda) {
       EXPECT_EQ(line("cuda_update", cc_counts(r)), expected[2]);
       if (k <= dyng::detail::cycle_count_lean_max_length) {
-        graph_u32 again = prior.clone(res_);
-        cycle_count::result r_lean = cycle_count::compute(res_, again, lean(k));
-        EXPECT_EQ(cycle_count::update(res_, again, batch.view(), r_lean).engine_used,
-                  dyng::engine::lean);
-        EXPECT_EQ(line("cuda_update", cc_counts(r_lean)), expected[2]);
+        for (const auto path : lean_paths) {
+          graph_u32 again = prior.clone(res_);
+          cycle_count::result r_lean = cycle_count::compute(res_, again, lean(k));
+          take(r_lean, path);
+          EXPECT_EQ(cycle_count::update(res_, again, batch.view(), r_lean).engine_used,
+                    dyng::engine::lean);
+          EXPECT_EQ(line("cuda_update", cc_counts(r_lean)), expected[2]);
+        }
       }
       continue;
     }

@@ -52,9 +52,11 @@
  * options::cuda_engine = engine::lean chooses the lean engine (lean_engine.hpp) for update() on
  * cuda. It takes the same change lists and the same marks as the fused engine, and its two passes
  * are count(-) and enact_lean (cycle_count.enact_lean), with the sub-stages cycle_count.lean_plan,
- * cycle_count.lean_marks and cycle_count.lean_count inside. compute_lean runs the static counters,
- * which store nothing in the result. The engine counts lengths of up to
- * cycle_count_lean_max_length; a longer bound is refused before anything changes.
+ * cycle_count.lean_marks, cycle_count.lean_scan, cycle_count.lean_gather and cycle_count.lean_count
+ * inside. If it scans the graph for the in-neighbours of the changed sources, it does so once, in
+ * count(-), for both passes. compute_lean runs the static counters, which store nothing in the
+ * result. The engine counts lengths of up to cycle_count_lean_max_length; a longer bound is refused
+ * before anything changes.
  */
 #pragma once
 
@@ -798,8 +800,9 @@ class cycle_count_problem final
    *        C8): once reserved, no allocation, and at most four host synchronizations on CUDA
    *        (the staging of the change lists without set semantics, the item counts of the delete
    *        phase on G_t and of the insert phase on G_{t+1}, and the copy of both histograms) and
-   *        none on the host backends. The lean engine has cycle_count_lean_host_syncs(), and one more
-   *        for every further chunk of pairs that the update had to expand.
+   *        none on the host backends. The lean engine has cycle_count_lean_host_syncs(), and what
+   *        the update recorded on top: repeated scans, and further groups of sources and chunks of
+   *        pairs.
    * @return The budget (checked by the update enactor in DYNG_DEBUG_BUDGETS builds).
    */
   [[nodiscard]] framework::budget algorithm_budget(framework::context& ctx) const noexcept;
@@ -814,8 +817,9 @@ class cycle_count_problem final
 
   /**
    * @brief cycle_count.enact_lean: the insertion pass of the lean engine on the resident G_{t+1}
-   *        (cycle_count.lean_marks if the graph brings no marks, cycle_count.lean_count) and the
-   *        copy of both histograms, then the signed delta (cycle_count.finalize).
+   *        (cycle_count.lean_marks if the graph brings no marks, cycle_count.lean_count; a scan of
+   *        G_{t+1} only on the path scan_per_pass) and the copy of both histograms, then the signed
+   *        delta (cycle_count.finalize).
    * @throws internal_error, capacity_error as finalize; cuda_error.
    */
   void enact_lean(framework::context& ctx, new_graph g, const applied& applied, stats_type& stats);
@@ -841,7 +845,8 @@ class cycle_count_problem final
   void fill_counts(stats_type& stats) const;
   /// CUDA, count(-): the change lists on the device and the delete phase on the resident G_t.
   void count_minus_cuda(framework::context& ctx, const container_type& g);
-  /// CUDA, count(-) of the lean engine: the change lists, the plan and the deletion pass on G_t.
+  /// CUDA, count(-) of the lean engine: the change lists, the plan, the scan and the deletion pass
+  /// on G_t.
   void count_minus_lean(framework::context& ctx, const container_type& g);
   /// CUDA, count(-) of both engines: lease the device scratch and put the change lists on the
   /// device (device_changes_).
@@ -858,6 +863,7 @@ class cycle_count_problem final
   std::int64_t bound_before_ = 2;                 ///< the histogram bound of G_t
   std::int64_t bound_after_ = 2;                  ///< the histogram bound of G_{t+1}
   std::int64_t device_length_ = 2;                ///< cuda: the bound of the device phases
+  std::int64_t vertices_after_ = 0;               ///< cuda: every id of the batch is below it
   const normalized_batch<vertex_t>* normalized_ = nullptr;  ///< the framework's Step 0, if any
   /// cuda under as_sets: the engine reads the framework's lists (no copy in the workspace).
   bool lists_shared_ = false;

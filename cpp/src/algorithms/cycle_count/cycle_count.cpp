@@ -435,6 +435,7 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::normalize(framework::conte
       }
     }
     device_length_ = expect_device_length(state_->opt, n_after, "cycle_count::update");
+    vertices_after_ = n_after;
   }
 }
 
@@ -658,6 +659,7 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_lean(
   lean_.changes = device_changes_;
   lean_.deletions = static_cast<std::uint32_t>(deletions_);
   lean_.insertions = static_cast<std::uint32_t>(insertions_);
+  lean_.vertices = vertices_after_;
   lean_.length = static_cast<int>(device_length_);
   lean_.knobs = state_->lean_knobs;
   const auto& d = graph_access::device_out(res, g);
