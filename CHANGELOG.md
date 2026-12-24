@@ -52,8 +52,9 @@ Before 0.1.0 anything may change.
   which `ci/cmake_consumer.sh` requires; a build of 0.4.0 asks for 0.4.
 - The roadmap (`docs/roadmap.md`): multi-GPU support is the main item of 0.5 and leaves the "Not
   planned" list (the author's decision of 2026-12-21; GOVERNANCE.md, approvals log). It is in
-  design; nothing of it is implemented yet. The planned scope, which that decision does not set, is
-  the existing algorithms on the GPUs of one machine. Distributed memory across nodes and HIP or
+  design: only the internal base and its checks exist (ADR 0131), and no algorithm runs on more than
+  one GPU. The planned scope, which that decision does not set, is the existing algorithms on the
+  GPUs of one machine. Distributed memory across nodes and HIP or
   SYCL backends stay not planned; "Open to contributors" now names all three.
 
 ### Fixed (tests only)
@@ -62,6 +63,9 @@ Before 0.1.0 anything may change.
   only on a tree of the 0.4 series. Its `monkeypatch.undo()` also dropped the fixture that lets
   these tests write certificates of any series; it now undoes its own patch only. Its assertions
   are unchanged.
+- Two test kernels that wait by the clock, the delayed copy of the stream tests and the one of
+  `python/tests/test_cuda.py`, could wait for minutes: an illegal memory access of any process can set
+  `clock64()` back to 0 in all kernels on its card. They now add up the forward steps of the clock.
 
 ## [0.4.0] - 2026-11-28
 
