@@ -16,6 +16,12 @@
 #   gpu        ctest -L gpu: the CUDA tests
 #   cpu        ctest -L cpu in the same CUDA-enabled build (the default backend becomes cuda there,
 #              so the CPU suites are checked against a CUDA build too)
+#   two-gpu    code on several parts, on two cards (ADR 0131): ci/two_gpu.sh runs the tests with the
+#              labels gpu and parts again, now with GPU ${DYNG_TEST_GPU} and a second card visible:
+#              the memory, streams and views of the parts, conformance checks C13 and C14, and the
+#              builds with a broken exchange that these must reject (parts.mutation.*). Skipped, with
+#              the reason in the log, on a machine with one card, without peer access between two,
+#              or while another program computes on the second one
 #   parity     the sssp golden corpus on the cuda backend with both engines (parity/compare.py
 #              --configs cuda,cuda-operators through the preset's dyng-compat-mosp, which runs the
 #              whole MOSP update, combined graph included): byte parity with MOSP-CUDA e220ee2 on
@@ -168,7 +174,8 @@
 #              gate does not compile (skipped if clang-tidy is missing)
 #
 # Machine rules (the development machine is shared): the GPU tests run on GPU ${DYNG_TEST_GPU}
-# (default 1; GPU 0 is kept for performance runs), and every heavy step takes the SHARED lock
+# (default 1; GPU 0 is kept for performance runs, and only the step two-gpu uses it beside the test
+# GPU, for a few minutes), and every heavy step takes the SHARED lock
 # ${DYNG_PERF_LOCK} and runs niced, so no build or test overlaps a timing run (which takes the lock
 # exclusively). Set DYNG_PERF_LOCK= (empty) to run without the lock elsewhere.
 set -euo pipefail
@@ -316,6 +323,19 @@ if ! skipped cpu; then
   else
     record "ctest -L cpu" FAILED
   fi
+fi
+
+if ! skipped two-gpu; then
+  step "parts on both cards (GPU ${gpu} and a second one)"
+  # The one step that uses another card than ${gpu}: the script picks it, and it alone sets both
+  # visible. 77 is its status for "cannot run here"; a certificate does not take that for passed.
+  two_gpu_status=0
+  heavy ci/two_gpu.sh "${build_dir}" "${gpu}" || two_gpu_status=$?
+  case "${two_gpu_status}" in
+    0) record "two-gpu (parts on both cards, broken exchanges)" passed ;;
+    77) record "two-gpu (parts on both cards, broken exchanges)" skipped ;;
+    *) record "two-gpu (parts on both cards, broken exchanges)" FAILED ;;
+  esac
 fi
 
 if ! skipped parity; then
