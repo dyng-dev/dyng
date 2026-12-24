@@ -5,7 +5,7 @@
  * @brief The parts of a run (framework/parts.hpp) on cards: their streams, blocks and memory, what
  *        an array waits for, the poison, the accesses of parts_test.cpp in kernels, the report and
  *        the counters, and kernels that wait: for a word of the host, and those of p = 1, 2, 4 and 8
- *        parts for each other. The tests with parts on two cards skip if only one is visible
+ *        parts for each other. The tests with parts on two cards skip if they cannot lie there
  *        (parts_support.hpp).
  */
 #include "core/resources_access.hpp"

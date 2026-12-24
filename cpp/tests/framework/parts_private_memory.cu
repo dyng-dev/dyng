@@ -8,10 +8,10 @@
  *
  * A program of its own (CTest `parts.private_memory_faults`), because the error is final: no CUDA
  * call of the process works after it. It does not run under memcheck, which reports the access, and
- * not beside other tests: the error sets clock64() back to 0 in every kernel on the reader's card,
- * also in those of other processes (measured; they are not disturbed otherwise). Kernels that wait
- * by the clock must bear it (cycle_count in parts_support.hpp).
- * Exit code 77 means skipped: fewer than two cards.
+ * not beside other tests: the error can set clock64() back to about 0 in every kernel on the reader's
+ * card, also in those of other processes (measured; they are not disturbed otherwise). Kernels that
+ * wait by the clock must bear it (support/cycle_count.hpp).
+ * Exit code 77 means skipped: parts cannot lie on two cards here.
  */
 #include "framework/parts_support.hpp"
 #include "util/cuda_check.hpp"
@@ -102,12 +102,12 @@ int run() {
 }  // namespace
 
 int main() {
-  const int cards = dyng::detail::cuda_device_count();
-  if (cards < 2) {
-    std::printf("needs 2 cards, %d visible\n", cards);
-    return dyng::test::two_gpus_required() ? 1 : 77;
-  }
   try {
+    const dyng::test::cards_for_parts& cards = dyng::test::usable_cards();
+    if (cards.count < 2) {
+      std::printf("needs 2 cards for its parts: %s\n", cards.missing.c_str());
+      return dyng::test::two_gpus_required() ? 1 : 77;
+    }
     return run();
   } catch (const std::exception& e) {
     std::printf("FAILED: %s\n", e.what());

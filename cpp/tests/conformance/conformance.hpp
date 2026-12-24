@@ -53,7 +53,6 @@
 #include "conformance/test_traits.hpp"
 #include "conformance/type_list.hpp"
 #include "core/budget_counters.hpp"
-#include "core/cuda_runtime.hpp"
 #include "framework/budgets.hpp"
 #include "framework/parts.hpp"
 #include "framework/parts_support.hpp"
@@ -716,11 +715,11 @@ struct has_parts_run<traits_t, graph_t,
                      std::void_t<decltype(sizeof(typename traits_t::template parts_run<graph_t>))>>
     : std::true_type {};
 
-/// The placements of C13 and C14: 1, 2, 4 and 8 parts on the first card and, if a second one is
-/// visible, 2, 4 and 8 parts that alternate between the two.
-inline std::vector<std::vector<int>> part_placements() {
+/// The placements of C13 and C14: 1, 2, 4 and 8 parts on the first card and, if parts can lie on a
+/// second one too, 2, 4 and 8 parts on both.
+inline std::vector<std::vector<int>> part_placements(int cards) {
   std::vector<std::vector<int>> out = test::one_card_placements();
-  if (detail::cuda_device_count() > 1) {
+  if (cards > 1) {
     const auto on_two = test::two_card_placements();
     out.insert(out.end(), on_two.begin(), on_two.end());
   }
@@ -946,7 +945,7 @@ void check_on_parts(bool (*compare)(const std::vector<std::vector<int>>&)) {
   }
 #if defined(DYNG_TEST_CUDA) && DYNG_TEST_CUDA
   DYNG_NEED_CARDS(test::two_gpus_required() ? 2 : 1);
-  EXPECT_TRUE(compare(part_placements())) << "nothing was compared";
+  EXPECT_TRUE(compare(part_placements(test::usable_cards().count))) << "nothing was compared";
 #else
   (void)compare;
   GTEST_SKIP() << "CUDA only: runs in the gpu conformance executable of " << traits::name;

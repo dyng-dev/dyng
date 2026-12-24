@@ -2,16 +2,19 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file parts_support.hpp
- * @brief Shared by the tests of the parts (framework/parts.hpp, part_access.cuh): what a test does
- *        when a card is missing, the names of violations in a failure, and random accesses through a
- *        checked view against a host model, run on the host by parts_test.cpp and in kernels by
- *        parts_cuda_test.cu.
+ * @brief Shared by the tests of the parts (framework/parts.hpp, part_access.cuh): which cards parts
+ *        can lie on and what a test does when one is missing, the names of violations in a failure,
+ *        and random accesses through a checked view against a host model, run on the host by
+ *        parts_test.cpp and in kernels by parts_cuda_test.cu.
  */
 #pragma once
 
 #include "core/cuda_runtime.hpp"
 #include "framework/parts.hpp"
 #include "support/cycle_count.hpp"
+
+#include <dyng/core/error.hpp>
+#include <dyng/core/resources.hpp>
 
 #include <gtest/gtest.h>
 
@@ -20,6 +23,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <numeric>
@@ -75,18 +79,62 @@ inline bool two_gpus_required() {
   return value != nullptr && std::string_view(value) == "1";
 }
 
-/// Leave the test if fewer than `count` cards are visible: skip it, or fail it with
+/// The cards that the parts of a test can lie on.
+struct cards_for_parts {
+  int count = 0;        ///< 0, 1 (card 0) or 2 (cards 0 and 1)
+  std::string missing;  ///< why it is not one card more
+};
+
+/**
+ * @brief Find them: a second card counts only if parts can lie on both, which needs peer access in
+ *        both directions, cooperative launch and memory pools.
+ * @param[in] visible How many cards the process sees.
+ * @param[in] place   Throws not_supported_error for a placement that a part_group refuses.
+ * @return The cards.
+ */
+inline cards_for_parts find_cards_for_parts(
+    int visible, const std::function<void(const std::vector<int>&)>& place) {
+  cards_for_parts out;
+  for (; out.count < 2; ++out.count) {
+    if (visible <= out.count) {
+      out.missing = std::to_string(visible) + " visible";
+      break;
+    }
+    std::vector<int> devices;  // the most parts that a test puts on these cards
+    for (int part = 0; part < framework::max_parts; ++part) {
+      devices.push_back(part % (out.count + 1));
+    }
+    try {
+      place(devices);
+    } catch (const not_supported_error& e) {
+      out.missing = e.what();
+      break;
+    }
+  }
+  return out;
+}
+
+/// The cards of this machine that parts can lie on.
+inline const cards_for_parts& usable_cards() {
+  static const cards_for_parts cards =
+      find_cards_for_parts(detail::cuda_device_count(), [](const std::vector<int>& devices) {
+        (void)framework::part_blocks(resources::cuda(), devices);
+      });
+  return cards;
+}
+
+/// Leave the test if parts cannot lie on `count` cards: skip it, or fail it with
 /// DYNG_TEST_REQUIRE_TWO_GPUS=1.
-#define DYNG_NEED_CARDS(count)                                                                \
-  do {                                                                                        \
-    const int visible_cards_ = ::dyng::detail::cuda_device_count();                           \
-    if (visible_cards_ < (count)) {                                                           \
-      if (::dyng::test::two_gpus_required()) {                                                \
-        FAIL() << "DYNG_TEST_REQUIRE_TWO_GPUS=1, but " << visible_cards_ << " of " << (count) \
-               << " card(s) visible";                                                         \
-      }                                                                                       \
-      GTEST_SKIP() << "needs " << (count) << " card(s), " << visible_cards_ << " visible";    \
-    }                                                                                         \
+#define DYNG_NEED_CARDS(cards)                                                              \
+  do {                                                                                      \
+    const ::dyng::test::cards_for_parts& usable_ = ::dyng::test::usable_cards();            \
+    if (usable_.count < (cards)) {                                                          \
+      if (::dyng::test::two_gpus_required()) {                                              \
+        FAIL() << "DYNG_TEST_REQUIRE_TWO_GPUS=1, but the test needs " << (cards)            \
+               << " card(s) for its parts: " << usable_.missing;                            \
+      }                                                                                     \
+      GTEST_SKIP() << "needs " << (cards) << " card(s) for its parts: " << usable_.missing; \
+    }                                                                                       \
   } while (false)
 
 /// Placements with every part on card 0.
@@ -94,9 +142,11 @@ inline std::vector<std::vector<int>> one_card_placements() {
   return {{0}, {0, 0}, {0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0, 0}};
 }
 
-/// Placements whose parts alternate between card 0 and card 1.
+/// Placements on cards 0 and 1. The parts alternate, and once two neighbours share a card: so any two
+/// of four parts lie on different cards in one of the placements. Of eight parts, two whose numbers
+/// differ by an even number always share a card.
 inline std::vector<std::vector<int>> two_card_placements() {
-  return {{0, 1}, {0, 1, 0, 1}, {0, 1, 0, 1, 0, 1, 0, 1}};
+  return {{0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {0, 1, 0, 1, 0, 1, 0, 1}};
 }
 
 /// "0,1,0,1", for a trace.

@@ -210,6 +210,15 @@ TEST(ConformanceKitParts, C14FindsAnErrorWithZerosOnly) {
   EXPECT_TRUE(c13<fault::with_zeros>()) << "C13 runs without poison";
 }
 
+TEST(ConformanceKitParts, ASecondCardIsUsedOnlyIfPartsCanLieOnIt) {
+  for (const std::vector<int>& devices : kit::part_placements(1)) {
+    EXPECT_EQ(devices, std::vector<int>(devices.size(), 0));
+  }
+  EXPECT_EQ(kit::part_placements(1), dyng::test::one_card_placements());
+  EXPECT_EQ(kit::part_placements(2).size(),
+            dyng::test::one_card_placements().size() + dyng::test::two_card_placements().size());
+}
+
 TEST(ConformanceKitParts, C14FindsAViolationBehindARightResult) {
   EXPECT_NONFATAL_FAILURE((void)c14<fault::undeclared_read>(),
                           "not_declared: words[3], owner part 0, reader part 1");

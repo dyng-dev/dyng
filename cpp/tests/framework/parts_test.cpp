@@ -3,9 +3,10 @@
 /**
  * @file parts_test.cpp
  * @brief The parts of a run (framework/parts.hpp) without a GPU: which placements are refused and
- *        how the cards are shared out, the memory and the poison of the parts, what a view allows,
- *        the report and the counters; and the accessor (framework/part_access.cuh) against a host
- *        model. parts_cuda_test.cu runs the same accesses in kernels.
+ *        how the cards are shared out, on which cards the tests can put parts, the memory and the
+ *        poison of the parts, what a view allows, the report and the counters; and the accessor
+ *        (framework/part_access.cuh) against a host model. parts_cuda_test.cu runs the same accesses
+ *        in kernels.
  *
  * The CTests `parts.mutation.access_<name>` build this file with one planted error in the accessor
  * each and run its `PartAccess*` suites; they pass when a test there fails.
@@ -368,6 +369,50 @@ TEST(PartPlacement, RefusesAPairWithoutPeerAccess) {
                 AllOf(HasSubstr("device 1 cannot access"), HasSubstr("device 2")));
   }
   EXPECT_EQ(blocks({0, 2}), (std::vector<int>{64, 84}));
+}
+
+/// The cards on which the tests would put parts if the fake cards `ids` were the visible ones.
+dyng::test::cards_for_parts cards_of(const std::vector<int>& ids) {
+  return dyng::test::find_cards_for_parts(
+      static_cast<int>(ids.size()), [&](const std::vector<int>& devices) {
+        std::vector<int> fakes;
+        for (const int device : devices) fakes.push_back(ids.at(static_cast<std::size_t>(device)));
+        (void)blocks(fakes);
+      });
+}
+
+TEST(PartPlacement, TestsUseASecondCardOnlyIfPartsCanLieOnIt) {
+  EXPECT_EQ(cards_of({0, 1}).count, 2);
+  EXPECT_EQ(cards_of({0, 1, 5}).count, 2) << "a third card is not asked";
+  EXPECT_EQ(cards_of({0, 2}).count, 2);
+  // Both cards are visible, and there is peer access in one direction only.
+  for (const auto& ids : {std::vector<int>{1, 2}, std::vector<int>{2, 1}}) {
+    const auto cards = cards_of(ids);
+    EXPECT_EQ(cards.count, 1);
+    EXPECT_THAT(cards.missing, HasSubstr("no peer access"));
+  }
+  EXPECT_EQ(cards_of({0, 4}).count, 1);
+  EXPECT_THAT(cards_of({0, 4}).missing, HasSubstr("cooperative launch"));
+  EXPECT_EQ(cards_of({0}).count, 1);
+  EXPECT_EQ(cards_of({0}).missing, "1 visible");
+  EXPECT_EQ(cards_of({5, 0}).count, 0) << "the tests need card 0";
+  EXPECT_THAT(cards_of({5, 0}).missing, HasSubstr("cudaMallocAsync"));
+  EXPECT_EQ(cards_of({}).count, 0);
+  EXPECT_EQ(cards_of({}).missing, "0 visible");
+}
+
+// Of four parts any two lie on different cards in one placement, so the hardware can stop a raw
+// access between them.
+TEST(PartPlacement, EveryPairOfFourPartsIsOnceOnTwoCards) {
+  for (std::size_t first = 0; first < 4; ++first) {
+    for (std::size_t second = 0; second < first; ++second) {
+      bool apart = false;
+      for (const std::vector<int>& devices : dyng::test::two_card_placements()) {
+        apart = apart || (devices.size() == 4 && devices[first] != devices[second]);
+      }
+      EXPECT_TRUE(apart) << "parts " << second << " and " << first;
+    }
+  }
 }
 
 // ------------------------------------------------------------------------------------------------

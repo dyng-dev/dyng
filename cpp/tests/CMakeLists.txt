@@ -1920,8 +1920,8 @@ endif()
 
 # The parts of a run on several GPUs (framework/parts.hpp) and how their kernels reach each other's
 # memory (framework/part_access.cuh): on the host, and on cards with p = 1, 2, 4 and 8 parts. The
-# tests with parts on two cards skip if one is visible, and fail then with
-# DYNG_TEST_REQUIRE_TWO_GPUS=1. part_access_probe.cu holds the pairs of kernels, through the unchecked
+# tests with parts on two cards skip if parts cannot lie on two of the visible ones, and fail then
+# with DYNG_TEST_REQUIRE_TWO_GPUS=1. part_access_probe.cu holds the pairs of kernels, through the unchecked
 # view and by hand, whose machine code is compared.
 dyng_add_test(
   NAME dyng_parts_tests
