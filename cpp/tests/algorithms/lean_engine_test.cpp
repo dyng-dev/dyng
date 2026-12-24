@@ -700,7 +700,7 @@ TEST(LeanEngineComposition, ALeanCycleCountSharesABatchWithAnSsspResult) {
   const resources res = resources::cuda();
   weighted_graph g = small_graph(res);
   dyng::cycle_count::options opt;
-  opt.max_length = 4;
+  opt.max_length = 5;
   opt.cuda_engine = engine::lean;
   auto tree = sssp_case::compute(res, g, engine::automatic);
   auto cycles = dyng::cycle_count::compute(res, g, opt);

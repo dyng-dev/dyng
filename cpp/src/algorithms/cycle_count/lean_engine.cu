@@ -24,6 +24,18 @@
  * has as many elements as the shorter one of N+(a) and N-(s), with a bound of 3 a change has as
  * many as the shorter one of N+(t) and N-(s).
  *
+ * **A bound of 5.** Both sides of a change have first hops, N+(t) and N-(s), so the pairs are
+ * numbered by change and side. The pairs of a chunk are written with their half paths and with the
+ * elements of length 4, and length 3 is counted on the way. A chunk holds whole changes, as many as
+ * have `pair_chunk` pairs together. The tables of its changes lie one after the other in an array of
+ * `table_slots` slots: one launch fills them with the half paths of the smaller side of each change,
+ * and one looks up those of the other side. If the tables do not fit, the changes take turns, and a
+ * change whose table alone is too large is counted in parts, one per interval of middle vertices.
+ *
+ * **The in-rows** of a bound of 5 are made by the kernels of the scan, which go through the graph
+ * twice: once to count the in-degrees, whose prefix sum gives the ends of the rows, and once to fill
+ * the rows from their ends.
+ *
  * **The scan.** Every source of a change gets a bit in an array of two bits per vertex (one for
  * each list of changes). Warps take rows of the graph from a shared counter, look the bit of every
  * neighbour up, and append the hits behind an atomic cursor. Rows longer than `hub_entries` are
@@ -34,7 +46,8 @@
  *
  * **Memory.** 16 bytes per pair of one chunk, 8 bytes per change, and 4 bytes per edge if the graph
  * brings no marks. A scan adds 2 bits per vertex, 20 bytes per hit, 8 bytes per change and 8 bytes
- * per piece of a long row.
+ * per piece of a long row. A bound of 5 needs 32 bytes per pair of one chunk and 48 per change, 4
+ * bytes per edge and one offset per vertex for the in-rows, and 8 bytes per slot of the tables.
  *
  * The host waits for the number of hits and for the total of each prefix sum, to know how many
  * launches follow (cycle_count_lean_host_syncs() counts those waits).
@@ -90,6 +103,9 @@ enum lean_scan_counter : std::uint8_t {
   lean_scan_counters,  ///< how many counters there are
   lean_scan_results = 3  ///< how many the host reads
 };
+
+/// The most numbers that the host reads at a time, apart from the histograms and whole arrays.
+constexpr std::size_t lean_most_results = 4;
 
 // ---- kernels -----------------------------------------------------------------------------------
 
@@ -168,12 +184,12 @@ __global__ void lean_flat_kernel(const unsigned long long* offsets, const std::u
   sums.flush(sums_out);
 }
 
-/// The scan of the rows [0, vertex_count): the hits of the rows of at most `hub_entries` entries,
-/// and the pieces (row, number) of the longer ones.
-template <typename rows_t>
-__global__ void lean_scan_kernel(const lean_collector<rows_t> collector,
-                                 const std::uint32_t vertex_count, const std::uint32_t hub_entries,
-                                 unsigned long long* pieces, unsigned long long* counters) {
+/// The scan of the rows [0, vertex_count): the collector takes the rows of at most `hub_entries`
+/// entries, and the longer ones are listed in pieces (row, number).
+template <typename collector_t>
+__global__ void lean_scan_kernel(const collector_t collector, const std::uint32_t vertex_count,
+                                 const std::uint32_t hub_entries, unsigned long long* pieces,
+                                 unsigned long long* counters) {
   const unsigned int lane = threadIdx.x & 31U;
   lean_sum own;
   own.clear();
@@ -213,12 +229,12 @@ __global__ void lean_scan_kernel(const lean_collector<rows_t> collector,
 }
 
 /// The scan of the pieces that lean_scan_kernel listed.
-template <typename rows_t>
-__global__ void lean_scan_pieces_kernel(const lean_collector<rows_t> collector,
+template <typename collector_t>
+__global__ void lean_scan_pieces_kernel(const collector_t collector,
                                         const std::uint32_t hub_entries,
                                         const unsigned long long* pieces,
                                         unsigned long long* counters) {
-  using position_type = typename rows_t::position_type;
+  using position_type = typename collector_t::position_type;
   const unsigned int lane = threadIdx.x & 31U;
   const unsigned long long number = counters[lean_at_pieces];
   const unsigned long long stride =
@@ -330,7 +346,7 @@ void prefix_sum(const resources& res, unsigned long long* values, const std::uin
   DYNG_CUDA_TRY(cub::DeviceScan::ExclusiveSum(temp, bytes, values, values, entries, stream));
 }
 
-/// Copy `count` numbers of the device, at most lean_scan_results, to the host (synchronizes the
+/// Copy `count` numbers of the device, at most lean_most_results, to the host (synchronizes the
 /// stream).
 template <typename edge_t>
 const unsigned long long* read_back(const resources& res, const unsigned long long* values,
@@ -342,6 +358,39 @@ const unsigned long long* read_back(const resources& res, const unsigned long lo
   DYNG_CUDA_TRY(cudaStreamSynchronize(native(res)));
   note_host_sync();  // the update's budget (I9) counts it
   return host;
+}
+
+/// Copy single numbers of the device to the host, together (synchronizes the stream once).
+template <std::size_t count, typename edge_t>
+const unsigned long long* read_back_each(const resources& res,
+                                         const unsigned long long* const (&values)[count],
+                                         cycle_count_lean_workspace<edge_t>& ws) {
+  static_assert(count <= lean_most_results, "host_totals has no room for more");
+  unsigned long long* host = ws.host_totals.data() + lean_totals;
+  for (std::size_t i = 0; i < count; ++i) {
+    DYNG_CUDA_TRY(cudaMemcpyAsync(host + i, values[i], sizeof(unsigned long long),
+                                  cudaMemcpyDeviceToHost, native(res)));
+  }
+  DYNG_CUDA_TRY(cudaStreamSynchronize(native(res)));
+  note_host_sync();  // the update's budget (I9) counts it
+  return host;
+}
+
+/// Copy a whole array of the device to the host (synchronizes the stream). Only a division of the
+/// work that depends on every change needs it.
+const unsigned long long* read_array(const resources& res, const unsigned long long* values,
+                                     const std::size_t count, buffer<unsigned long long>& host) {
+  if (host.size() < count) {
+    note_reservation();  // a deliberate growth of a reusable array (I9)
+    host = buffer<unsigned long long>();
+    host = buffer<unsigned long long>(count + count / 2, res.stream(),
+                                      resources_access::staging_memory(res), res.device());
+  }
+  DYNG_CUDA_TRY(cudaMemcpyAsync(host.data(), values, count * sizeof(unsigned long long),
+                                cudaMemcpyDeviceToHost, native(res)));
+  DYNG_CUDA_TRY(cudaStreamSynchronize(native(res)));
+  note_host_sync();  // the update's budget (I9) counts it
+  return host.data();
 }
 
 /// Room for `count` entries of an array that never needs more than `limit`: headroom as in
@@ -532,6 +581,40 @@ std::uint32_t groups_for(const std::uint64_t hits, const std::uint64_t max_hits)
                                 1U + (hits + hits / 4U) / max_hits, lean_most_groups));
 }
 
+/// Room for the pieces of the rows of a graph above `hub_entries` entries.
+template <typename edge_t>
+unsigned long long* reserve_pieces(const resources& res, const cycle_device_graph<edge_t>& graph,
+                                   const std::uint32_t hub_entries,
+                                   cycle_count_lean_workspace<edge_t>& ws) {
+  // A row of more than h entries has less than 2 x length / h pieces of h entries.
+  return ws.hub_pieces.reserve_with_headroom(
+      res,
+      static_cast<std::size_t>(2U * static_cast<std::uint64_t>(graph.edge_count) / hub_entries) +
+          1);
+}
+
+/// Hand every entry of a graph to a collector of join.cuh. The counters are zero before it.
+template <typename collector_t, typename edge_t>
+void scan_rows(const resources& res, const cycle_device_graph<edge_t>& graph,
+               const collector_t& collector, const std::uint32_t hub_entries,
+               unsigned long long* pieces, unsigned long long* counters) {
+  const cudaStream_t stream = native(res);
+  const auto edges = static_cast<std::uint64_t>(graph.edge_count);
+  const auto vertices = static_cast<std::uint32_t>(graph.vertex_count);
+  constexpr std::uint64_t rows_per_block = std::uint64_t{lean_scan_rows} * lean_warps_per_block;
+  lean_scan_kernel<collector_t>
+      <<<static_cast<unsigned int>(std::min(vertices / rows_per_block + 1, lean_scan_blocks)),
+         lean_block_size, 0, stream>>>(collector, vertices, hub_entries, pieces, counters);
+  DYNG_CHECK_KERNEL(stream);
+  if (edges > hub_entries) {  // else no row is that long
+    lean_scan_pieces_kernel<collector_t>
+        <<<static_cast<unsigned int>(
+               std::min(2U * edges / hub_entries / lean_warps_per_block + 1, lean_scan_blocks)),
+           lean_block_size, 0, stream>>>(collector, hub_entries, pieces, counters);
+    DYNG_CHECK_KERNEL(stream);
+  }
+}
+
 /// One scan of all entries of a graph (stage cycle_count.lean_scan): the hits of the request are
 /// left in `ws.hits`, in any order. If the buffer is too small, it grows and the scan is repeated.
 template <typename edge_t>
@@ -551,9 +634,7 @@ lean_hits scan_graph(const resources& res, const cycle_device_graph<edge_t>& gra
   DYNG_CUDA_TRY(cudaMemsetAsync(wanted.words, 0, words * sizeof(std::uint32_t), stream));
   launch_for(res, lists.all, lean_want_sources{lists, request.group, request.groups, wanted});
 
-  // A row of more than h entries has less than 2 x length / h pieces of h entries.
-  unsigned long long* pieces = ws.hub_pieces.reserve_with_headroom(
-      res, static_cast<std::size_t>(2U * edges / hub_entries) + 1);
+  unsigned long long* pieces = reserve_pieces(res, graph, hub_entries, ws);
   unsigned long long* counters = ws.scan_counters.reserve(res, lean_scan_counters);
   if (ws.hits.capacity() == 0) {
     ws.hits.reserve(
@@ -567,19 +648,7 @@ lean_hits scan_graph(const resources& res, const cycle_device_graph<edge_t>& gra
                                            room, ws.hits.data(), counters + lean_at_hits};
     DYNG_CUDA_TRY(
         cudaMemsetAsync(counters, 0, lean_scan_counters * sizeof(unsigned long long), stream));
-    const auto vertices = static_cast<std::uint32_t>(graph.vertex_count);
-    constexpr std::uint64_t rows_per_block = std::uint64_t{lean_scan_rows} * lean_warps_per_block;
-    lean_scan_kernel<rows_t>
-        <<<static_cast<unsigned int>(std::min(vertices / rows_per_block + 1, lean_scan_blocks)),
-           lean_block_size, 0, stream>>>(collector, vertices, hub_entries, pieces, counters);
-    DYNG_CHECK_KERNEL(stream);
-    if (edges > hub_entries) {  // else no row is that long
-      lean_scan_pieces_kernel<rows_t>
-          <<<static_cast<unsigned int>(
-                 std::min(2U * edges / hub_entries / lean_warps_per_block + 1, lean_scan_blocks)),
-             lean_block_size, 0, stream>>>(collector, hub_entries, pieces, counters);
-      DYNG_CHECK_KERNEL(stream);
-    }
+    scan_rows(res, graph, collector, hub_entries, pieces, counters);
 #if !defined(DYNG_MUTATION_CUDA_LEAN_INSERTIONS_MISSING)
     if (lists.all > lists.own) {
       const std::uint32_t insertions = lists.all - lists.own;
@@ -591,7 +660,10 @@ lean_hits scan_graph(const resources& res, const cycle_device_graph<edge_t>& gra
     const unsigned long long* found = read_back(res, counters, lean_scan_results, ws);
     lean_hits hits{found[lean_at_hits], found[lean_at_own]};
     update.counters.hub_pieces += found[lean_at_pieces];
-    update.counters.extra_syncs += update.counters.scans++ > 0 ? 1 : 0;
+    // The fixed number of a bound of 5 has no scan in it.
+    const bool planned = update.length <= 4 && update.counters.scans == 0;
+    ++update.counters.scans;
+    update.counters.extra_syncs += planned ? 0 : 1;
 #if defined(DYNG_MUTATION_CUDA_LEAN_HITS_DROPPED)
     hits.total = std::min(hits.total, room);  // what found no room is lost
 #endif
@@ -690,6 +762,261 @@ void count_by_own_scans(const resources& res, const pass_t& pass,
   }
 }
 
+// ---- length 5 -----------------------------------------------------------------------------------
+
+/// The in-rows of the graph of a pass (stage cycle_count.lean_in_rows), left in the workspace.
+template <typename edge_t>
+lean_graph_in_rows<device_offset_t<edge_t>> make_in_rows(const resources& res,
+                                                         const cycle_device_graph<edge_t>& graph,
+                                                         const lean_rows<edge_t>& rows,
+                                                         cycle_count_lean_update& update,
+                                                         cycle_count_lean_workspace<edge_t>& ws) {
+  using offset_t = device_offset_t<edge_t>;
+  const scoped_stage stage(res, "cycle_count.lean_in_rows");
+  const cudaStream_t stream = native(res);
+  const auto offsets_count = static_cast<std::size_t>(graph.vertex_count) + 1;
+  const auto edges = static_cast<std::uint64_t>(graph.edge_count);
+  const std::uint32_t hub_entries = update.knobs.hub_entries;
+  offset_t* offsets = ws.graph_in_offsets.reserve_with_headroom(res, offsets_count);
+  // As large as the graph, so it gets little headroom: a sixteenth of the edges.
+  std::uint32_t* entries = reserve_up_to(res, ws.graph_in_entries, edges, edges + edges / 16U + 1U);
+  unsigned long long* pieces = reserve_pieces(res, graph, hub_entries, ws);
+  unsigned long long* counters = ws.scan_counters.reserve(res, lean_scan_counters);
+
+  const auto clear_counters = [&] {
+    DYNG_CUDA_TRY(
+        cudaMemsetAsync(counters, 0, lean_scan_counters * sizeof(unsigned long long), stream));
+  };
+  DYNG_CUDA_TRY(cudaMemsetAsync(offsets, 0, offsets_count * sizeof(offset_t), stream));
+  clear_counters();
+  scan_rows(res, graph, lean_in_degrees<lean_rows<edge_t>>{rows, offsets}, hub_entries, pieces,
+            counters);
+  // The sums up to and with each row are the ends of the rows; the last one, of no vertex, is m.
+  std::size_t bytes = 0;
+  DYNG_CUDA_TRY(
+      cub::DeviceScan::InclusiveSum(nullptr, bytes, offsets, offsets, offsets_count, stream));
+  unsigned char* temp = ws.scan_temp.reserve_with_headroom(res, std::max<std::size_t>(bytes, 1));
+  DYNG_CUDA_TRY(
+      cub::DeviceScan::InclusiveSum(temp, bytes, offsets, offsets, offsets_count, stream));
+  clear_counters();
+  scan_rows(res, graph, lean_fill_in_rows<lean_rows<edge_t>>{rows, offsets, entries}, hub_entries,
+            pieces, counters);
+  ++update.counters.in_row_builds;
+  return {offsets, entries};
+}
+
+/// What a filling of the array of tables serves: consecutive changes of a chunk.
+struct lean_table_range {
+  std::uint64_t base = 0;         ///< the slots of the changes before them
+  std::uint64_t slots = 0;        ///< their slots
+  std::uint64_t first_fill = 0;   ///< the first half path that fills their tables
+  std::uint64_t last_fill = 0;    ///< one past the last one
+  std::uint64_t first_probe = 0;  ///< the first half path that is looked up
+  std::uint64_t last_probe = 0;   ///< one past the last one
+  std::uint32_t part_first = 0;   ///< lean_table::part_first
+  std::uint32_t part_size = 0;    ///< lean_table::part_size
+};
+
+/// The chunk that is counted: whole changes and their pairs.
+struct lean_change_chunk {
+  std::uint32_t first = 0;     ///< the first change
+  std::uint32_t changes = 0;   ///< how many there are
+  std::uint32_t pairs = 0;     ///< their pairs
+  std::uint32_t vertices = 0;  ///< the vertices of the graph
+};
+
+/// Fill the tables of some changes of a chunk and look the other half paths up: the sum over x of
+/// A[x] * C[x] of join.cuh for each of them.
+template <typename sides_t, typename edge_t>
+void count_in_tables(const resources& res, const sides_t& sides, const lean_change_chunk& chunk,
+                     const lean_table_range& range, unsigned long long* counts,
+                     cycle_count_lean_update& update, cycle_count_lean_workspace<edge_t>& ws) {
+  // One part of a split table may be asked for less than all slots; the rest is not touched.
+  unsigned long long* words = reserve_up_to(res, ws.table, range.slots, update.knobs.table_slots);
+  DYNG_CUDA_TRY(cudaMemsetAsync(words, 0, static_cast<std::size_t>(range.slots) * sizeof(*words),
+                                native(res)));
+  const lean_table table{words,          ws.table_sizes.data(), range.base,
+                         chunk.vertices, range.part_first,      range.part_size};
+  const auto launch = [&](const auto& body, const unsigned long long* offsets,
+                          const std::uint64_t first, const std::uint64_t last) {
+    for_each_chunk(last - first, update.knobs.walk_chunk,
+                   [&](const std::uint64_t from, const std::uint64_t to) {
+                     launch_flat(res, offsets, chunk.pairs, first + from, first + to, body, counts);
+                     ++update.counters.walk_chunks;
+                   });
+  };
+  launch(lean_half_paths<sides_t, true>{sides, table, chunk.first, ws.pair_change.data(),
+                                        ws.pair_vertex.data()},
+         ws.second_hops.data(), range.first_fill, range.last_fill);
+  launch(lean_half_paths<sides_t, false>{sides, table, chunk.first, ws.pair_change.data(),
+                                         ws.pair_vertex.data()},
+         ws.probes.data(), range.first_probe, range.last_probe);
+  ++update.counters.tables;
+  update.counters.table_parts += range.part_size > 0 ? 1 : 0;
+}
+
+/// The tables of a chunk whose slots do not fit the array together: the changes take turns, and the
+/// table of a single change that is too large is counted in parts. The host needs to know where each
+/// change begins, which is one more synchronization.
+template <typename sides_t, typename edge_t>
+void count_in_split_tables(const resources& res, const sides_t& sides,
+                           const lean_change_chunk& chunk, const std::uint64_t first_pair,
+                           unsigned long long* counts, cycle_count_lean_update& update,
+                           cycle_count_lean_workspace<edge_t>& ws) {
+  const std::size_t rows = std::size_t{chunk.changes} + 1;
+  unsigned long long* device = ws.table_cuts.reserve_with_headroom(res, 3 * rows);
+  launch_for(
+      res, rows,
+      lean_cut_tables{ws.first_hops.data() + 2 * std::size_t{chunk.first}, first_pair,
+                      ws.table_sizes.data(), ws.second_hops.data(), ws.probes.data(), device});
+  const unsigned long long* cuts = read_array(res, device, 3 * rows, ws.host_cuts);
+  ++update.counters.extra_syncs;
+  const std::uint64_t table_slots = update.knobs.table_slots;
+  const auto range_of = [cuts](const std::size_t from, const std::size_t to) {
+    lean_table_range range;
+    range.base = cuts[3 * from];
+    range.slots = cuts[3 * to] - cuts[3 * from];
+    range.first_fill = cuts[3 * from + 1];
+    range.last_fill = cuts[3 * to + 1];
+    range.first_probe = cuts[3 * from + 2];
+    range.last_probe = cuts[3 * to + 2];
+    return range;
+  };
+  std::size_t from = 0;
+  while (from < chunk.changes) {
+    std::size_t to = from + 1;
+    while (to < chunk.changes && cuts[3 * (to + 1)] - cuts[3 * from] <= table_slots) {
+      ++to;
+    }
+    lean_table_range range = range_of(from, to);
+    from = to;
+    if (range.slots <= table_slots) {
+      if (range.slots > 0) {
+        count_in_tables(res, sides, chunk, range, counts, update, ws);
+      }
+      continue;
+    }
+    // One change. A part has a slot for each of its vertices, so it is never too full.
+    for (std::uint64_t vertex = 0; vertex < chunk.vertices; vertex += table_slots) {
+      range.slots = std::min<std::uint64_t>(table_slots, chunk.vertices - vertex);
+      range.part_first = static_cast<std::uint32_t>(vertex);
+      range.part_size = static_cast<std::uint32_t>(range.slots);
+      count_in_tables(res, sides, chunk, range, counts, update, ws);
+#if defined(DYNG_MUTATION_CUDA_LEAN_TABLE_PART_TWICE)
+      if (vertex == 0) {
+        count_in_tables(res, sides, chunk, range, counts, update, ws);
+      }
+#endif
+    }
+  }
+}
+
+/// The cycles that the changes of one chunk own: length 5, and with `all_lengths` also 3 and 4. Its
+/// pairs are those from `first_pair` on. One synchronization, and one more if the tables are split.
+template <typename sides_t, typename edge_t>
+void count_chunk_of_changes(const resources& res, const sides_t& sides, const bool all_lengths,
+                            const std::uint32_t groups, const lean_change_chunk& chunk,
+                            const std::uint64_t first_pair, unsigned long long* counts,
+                            cycle_count_lean_update& update,
+                            cycle_count_lean_workspace<edge_t>& ws) {
+  const std::uint64_t pairs = chunk.pairs;
+  const std::uint64_t most = std::uint64_t{update.knobs.pair_chunk};
+  std::uint32_t* pair_group = reserve_up_to(res, ws.pair_change, pairs, most);
+  std::uint32_t* pair_vertex = reserve_up_to(res, ws.pair_vertex, pairs, most);
+  unsigned long long* fills = reserve_up_to(res, ws.second_hops, pairs + 1, most + 1);
+  unsigned long long* probes = reserve_up_to(res, ws.probes, pairs + 1, most + 1);
+  unsigned long long* searches = reserve_up_to(res, ws.searches, pairs + 1, most + 1);
+  const std::size_t both = 2 * std::size_t{chunk.changes};
+  unsigned long long* per_side = ws.per_side.reserve_with_headroom(res, both);
+  unsigned long long* slots =
+      ws.table_sizes.reserve_with_headroom(res, std::size_t{chunk.changes} + 1);
+  DYNG_CUDA_TRY(cudaMemsetAsync(per_side, 0, both * sizeof(*per_side), native(res)));
+
+  launch_flat(res, ws.first_hops.data(), groups, first_pair, first_pair + pairs,
+              lean_expand_sides<sides_t>{sides, all_lengths, chunk.first, pair_group, pair_vertex,
+                                         fills, searches, per_side},
+              counts);
+  launch_for(res, pairs, lean_choose_sides{chunk.first, pair_group, per_side, fills, probes});
+  launch_for(res, chunk.changes, lean_size_tables{per_side, chunk.vertices, slots});
+  prefix_sum(res, searches, chunk.pairs, ws);
+  prefix_sum(res, fills, chunk.pairs, ws);
+  prefix_sum(res, probes, chunk.pairs, ws);
+  prefix_sum(res, slots, chunk.changes, ws);
+  const unsigned long long* found = read_back_each(
+      res, {searches + pairs, fills + pairs, probes + pairs, slots + chunk.changes}, ws);
+  const std::uint64_t elements = found[0];
+  lean_table_range whole;
+  whole.last_fill = found[1];
+  whole.last_probe = found[2];
+  whole.slots = found[3];
+  ++update.counters.pair_chunks;
+
+  for_each_chunk(
+      elements, update.knobs.walk_chunk, [&](const std::uint64_t from, const std::uint64_t to) {
+        launch_flat(res, searches, chunk.pairs, from, to,
+                    lean_search_sides<sides_t>{sides, all_lengths, pair_group, pair_vertex},
+                    counts);
+        ++update.counters.walk_chunks;
+      });
+  if (whole.slots > update.knobs.table_slots) {
+    count_in_split_tables(res, sides, chunk, first_pair, counts, update, ws);
+  } else if (whole.slots > 0) {
+    count_in_tables(res, sides, chunk, whole, counts, update, ws);
+  }
+}
+
+/// The cycles of length 5 of a pass from both sides, and with `all_lengths` the shorter ones too
+/// (stages cycle_count.lean_in_rows and cycle_count.lean_count).
+template <typename pass_t, typename edge_t>
+void count_from_both_sides(const resources& res, const pass_t& pass,
+                           const cycle_device_graph<edge_t>& graph, const std::uint32_t changes,
+                           const bool all_lengths, unsigned long long* counts,
+                           cycle_count_lean_update& update,
+                           cycle_count_lean_workspace<edge_t>& ws) {
+  using sides_t = lean_sides<pass_t, lean_graph_in_rows<device_offset_t<edge_t>>>;
+  const sides_t sides{pass, make_in_rows(res, graph, pass.rows, update, ws)};
+  const scoped_stage stage(res, "cycle_count.lean_count");
+  const std::uint32_t groups = 2U * changes;  // changes are below 0x7f7f7f7f
+  unsigned long long* first_hops =
+      ws.first_hops.reserve_with_headroom(res, std::size_t{groups} + 1);
+  launch_each(res, changes, lean_side_starts<sides_t>{sides, all_lengths, first_hops}, counts);
+  prefix_sum(res, first_hops, groups, ws);
+  const std::uint64_t pairs = *read_back(res, first_hops + groups, 1, ws);
+  // What the fixed number of the bound allows: this one and that of one chunk, unless another path
+  // counts the shorter lengths and has used them.
+  update.counters.extra_syncs += all_lengths ? 0 : 1;
+  bool first_chunk = all_lengths;
+  const auto count = [&](const std::uint32_t from, const std::uint32_t to,
+                         const std::uint64_t first_pair, const std::uint64_t last_pair) {
+    if (first_pair == last_pair) {
+      return;
+    }
+    const lean_change_chunk chunk{from, to - from,
+                                  static_cast<std::uint32_t>(last_pair - first_pair),
+                                  static_cast<std::uint32_t>(graph.vertex_count)};
+    count_chunk_of_changes(res, sides, all_lengths, groups, chunk, first_pair, counts, update, ws);
+    update.counters.extra_syncs += first_chunk ? 0 : 1;
+    first_chunk = false;
+  };
+  const std::uint64_t pair_chunk = update.knobs.pair_chunk;
+  if (pairs <= pair_chunk) {
+    count(0, changes, 0, pairs);
+    return;
+  }
+  const unsigned long long* begins =
+      read_array(res, first_hops, std::size_t{groups} + 1, ws.host_pairs);
+  ++update.counters.extra_syncs;
+  const auto begin_of = [begins](const std::uint32_t w) { return begins[2 * std::size_t{w}]; };
+  for (std::uint32_t from = 0; from < changes;) {
+    std::uint32_t to = from + 1;
+    while (to < changes && begin_of(to + 1) - begin_of(from) <= pair_chunk) {
+      ++to;
+    }
+    count(from, to, begin_of(from), begin_of(to));
+    from = to;
+  }
+}
+
 /// One pass: the cycles that its changes own, added to its slot of `totals`.
 template <row_pass pass, typename edge_t>
 void run_pass(const resources& res, const cycle_device_graph<edge_t>& graph,
@@ -710,19 +1037,25 @@ void run_pass(const resources& res, const cycle_device_graph<edge_t>& graph,
   const lean_pass<lean_rows<edge_t>, pass> p{{rows.offsets, rows.neighbors, marks}, list};
   unsigned long long* counts = ws.totals.data() + (deleting ? std::size_t{0} : lean_slot);
   switch (update.counters.path) {
+    case cycle_count_lean_path::in_rows:
+      count_from_both_sides(res, p, graph, changes, true, counts, update, ws);
+      return;
     case cycle_count_lean_path::scan: {
       lean_repeats once;
       count_by_joins(res, p, changes, base, counts, update, once, ws);
-      return;
+      break;
     }
     case cycle_count_lean_path::scan_per_pass:
       count_by_own_scans(res, p, graph, changes, update.known_hits[deleting ? 0 : 1], counts,
                          update, ws);
-      return;
+      break;
     case cycle_count_lean_path::walk:
     case cycle_count_lean_path::automatic:  // begin() has decided
       count_by_walks(res, p, changes, counts, update, ws);
-      return;
+      break;
+  }
+  if (update.length > 4) {  // they count up to 4
+    count_from_both_sides(res, p, graph, changes, false, counts, update, ws);
   }
 }
 
@@ -737,11 +1070,11 @@ void cycle_count_lean_begin(const resources& res, const cycle_device_graph<edge_
                " vertices, not ", update.length);
   DYNG_EXPECTS(update.knobs.pair_chunk > 0 && update.knobs.walk_chunk > 0 &&
                    update.knobs.first_hits > 0 && update.knobs.max_hits > 0 &&
-                   update.knobs.hub_entries > 0,
+                   update.knobs.hub_entries > 0 && update.knobs.table_slots > 0,
                "cycle_count: a chunk or a buffer of the lean engine holds at least one element");
   const scoped_device guard(res.device());
   const cudaStream_t stream = native(res);
-  constexpr std::size_t host_entries = lean_totals + lean_scan_results;
+  constexpr std::size_t host_entries = lean_totals + lean_most_results;
   if (ws.host_totals.size() < host_entries) {
     ws.host_totals = buffer<unsigned long long>(
         host_entries, res.stream(), resources_access::staging_memory(res), res.device());
@@ -754,8 +1087,14 @@ void cycle_count_lean_begin(const resources& res, const cycle_device_graph<edge_
   if (update.length < 3 || changes == 0) {
     return;  // no last edge to find
   }
-  if (update.knobs.path != cycle_count_lean_path::automatic) {
+  const bool forced = update.knobs.path != cycle_count_lean_path::automatic &&
+                      update.knobs.path != cycle_count_lean_path::in_rows;
+  if (forced) {
     update.counters.path = update.knobs.path;
+    return;
+  }
+  if (update.length > 4) {
+    update.counters.path = cycle_count_lean_path::in_rows;  // length 5 needs them anyway
     return;
   }
   // The work of the walks, on G_t for both lists: what a choice of the path has to know.
@@ -845,6 +1184,16 @@ template <typename edge_t>
 using lean_deletion_joins = lean_join<lean_deletions<edge_t>, lean_in_rows>;
 template <typename edge_t>
 using lean_insertion_joins = lean_join<lean_insertions<edge_t>, lean_in_rows>;
+template <typename edge_t>
+using lean_deletion_sides =
+    lean_sides<lean_deletions<edge_t>, lean_graph_in_rows<device_offset_t<edge_t>>>;
+template <typename edge_t>
+using lean_insertion_sides =
+    lean_sides<lean_insertions<edge_t>, lean_graph_in_rows<device_offset_t<edge_t>>>;
+template <typename sides_t>
+using lean_fill_tables = lean_half_paths<sides_t, true>;
+template <typename sides_t>
+using lean_probe_tables = lean_half_paths<sides_t, false>;
 DYNG_REGISTER_KERNEL(lean_each_kernel<lean_length_2<lean_deletions<std::int32_t>>>);
 DYNG_REGISTER_KERNEL(lean_each_kernel<lean_length_2<lean_deletions<std::int64_t>>>);
 DYNG_REGISTER_KERNEL(lean_each_kernel<lean_length_2<lean_insertions<std::int32_t>>>);
@@ -881,12 +1230,43 @@ DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_join_4<lean_deletion_joins<std::int32
 DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_join_4<lean_deletion_joins<std::int64_t>>>);
 DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_join_4<lean_insertion_joins<std::int32_t>>>);
 DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_join_4<lean_insertion_joins<std::int64_t>>>);
-DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_rows<std::int32_t>>);
-DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_rows<std::int64_t>>);
-DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_rows<std::int32_t>>);
-DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_rows<std::int64_t>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_collector<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_collector<lean_rows<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_collector<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_collector<lean_rows<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_in_degrees<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_in_degrees<lean_rows<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_in_degrees<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_in_degrees<lean_rows<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_fill_in_rows<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_kernel<lean_fill_in_rows<lean_rows<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_fill_in_rows<lean_rows<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_scan_pieces_kernel<lean_fill_in_rows<lean_rows<std::int64_t>>>);
 DYNG_REGISTER_KERNEL(lean_scan_insertions_kernel<lean_rows<std::int32_t>>);
 DYNG_REGISTER_KERNEL(lean_scan_insertions_kernel<lean_rows<std::int64_t>>);
+DYNG_REGISTER_KERNEL(lean_each_kernel<lean_side_starts<lean_deletion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_each_kernel<lean_side_starts<lean_deletion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_each_kernel<lean_side_starts<lean_insertion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_each_kernel<lean_side_starts<lean_insertion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_expand_sides<lean_deletion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_expand_sides<lean_deletion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_expand_sides<lean_insertion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_expand_sides<lean_insertion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_search_sides<lean_deletion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_search_sides<lean_deletion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_search_sides<lean_insertion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_search_sides<lean_insertion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_fill_tables<lean_deletion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_fill_tables<lean_deletion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_fill_tables<lean_insertion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_fill_tables<lean_insertion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_probe_tables<lean_deletion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_probe_tables<lean_deletion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_probe_tables<lean_insertion_sides<std::int32_t>>>);
+DYNG_REGISTER_KERNEL(lean_flat_kernel<lean_probe_tables<lean_insertion_sides<std::int64_t>>>);
+DYNG_REGISTER_KERNEL(lean_for_kernel<lean_choose_sides>);
+DYNG_REGISTER_KERNEL(lean_for_kernel<lean_size_tables>);
+DYNG_REGISTER_KERNEL(lean_for_kernel<lean_cut_tables>);
 DYNG_REGISTER_KERNEL(lean_for_kernel<lean_want_sources>);
 DYNG_REGISTER_KERNEL(lean_for_kernel<lean_emit_entries>);
 DYNG_REGISTER_KERNEL(lean_for_kernel<lean_index_rows>);

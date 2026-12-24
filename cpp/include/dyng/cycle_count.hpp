@@ -173,9 +173,17 @@ struct options {
 
   /// The CUDA engine: automatic and fused select the fused kernels (the work queue of the static
   /// count, the per-change searches of the update: the Tier B engine of
-  /// docs/developer/framework.md); operators and lean throw not_supported_error in compute() and
-  /// update() (cycle_count has no operators engine in 0.1, and no lean engine yet). Ignored on the
-  /// host backends. A tunable (result::set_options()).
+  /// docs/developer/framework.md). operators throws not_supported_error in compute() and update()
+  /// (cycle_count has no operators engine in 0.1). Ignored on the host backends. A tunable
+  /// (result::set_options()).
+  ///
+  /// lean selects the lean engine for update(): it joins the neighbour lists of each changed edge
+  /// instead of searching paths, and it keeps nothing in the result between updates. Its counts are
+  /// those of fused; automatic never chooses it. compute() runs the same static count with both. The
+  /// lean engine counts cycles of up to 5 vertices: if the effective bound min(max_length, n) is
+  /// larger, compute() and update() throw not_supported_error before anything changes, and update()
+  /// uses the n after the batch, with every vertex that the batch names. So without a bound it takes
+  /// graphs of up to 5 vertices.
   engine cuda_engine = engine::automatic;
   /// The scheduler of the static count on the cuda backend (ignored elsewhere). A tunable.
   cuda_scheduler scheduler = cuda_scheduler::work_queue;
@@ -195,7 +203,8 @@ struct options {
  *   - `fallback_used`: always false (the update never recomputes);
  *   - `converged`: always true (no iteration cap);
  *   - `engine_used`: engine::operators on the host backends (the hooks of the template, one per
- *     stage), engine::fused on cuda (the fused per-change kernels).
+ *     stage); on cuda engine::fused (the fused per-change kernels), or engine::lean if
+ *     options::cuda_engine asks for it.
  * @ingroup cycle_count
  */
 struct stats : update_stats {
@@ -426,8 +435,9 @@ namespace dyng::cycle_count {
  * @throws invalid_argument_error if `g` does not have sorted rows (row_order::sorted) or allows
  *         parallel edges (multi_edges::allow), options::max_length is neither -1 nor >= 2, on cuda
  *         the effective bound exceeds 64, or `g` belongs to another backend than `res`.
- * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or
- *         options::cuda_engine is engine::operators or engine::lean on cuda.
+ * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or on
+ *         cuda options::cuda_engine is engine::operators, or engine::lean and the effective bound
+ *         exceeds 5.
  * @throws capacity_error         if a count exceeds 2^64 - 1 (host backends; on cuda the per-length
  *         device sums wrap at 2^64 as the original's do).
  * @throws out_of_memory_error    if host or device memory cannot be allocated.
@@ -481,9 +491,9 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         graph does not have sorted rows or allows parallel edges, `g` belongs to another
  *         backend than `res`, or on cuda the effective bound after the batch (with every vertex
  *         the batch names) would exceed 64 (nothing is changed).
- * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or
- *         options::cuda_engine is engine::operators or engine::lean on cuda (nothing is
- *         changed).
+ * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or on
+ *         cuda options::cuda_engine is engine::operators, or engine::lean and the effective bound
+ *         after the batch (with every vertex the batch names) would exceed 5 (nothing is changed).
  * @throws internal_error         if a bucket would become negative (then the graph was updated and
  *         `r` is left unusable).
  * @throws capacity_error         if a count exceeds 2^64 - 1 (host backends, and on cuda the

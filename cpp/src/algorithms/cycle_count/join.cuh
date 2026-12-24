@@ -5,8 +5,8 @@
 /**
  * @file join.cuh
  * @brief What the lean engine of cycle_count counts: the cycles that one change owns, one functor
- *        per length, over any rows type of util/row_access.cuh; and the in-neighbours that one scan
- *        of the graph collects for it (gathered_rows).
+ *        per length, over any rows type of util/row_access.cuh; the in-neighbours that one scan of
+ *        the graph collects for it, and the in-rows of a whole graph (gathered_rows).
  *
  * Only CUDA translation units include this header; lean_engine.cu launches the functors.
  *
@@ -39,6 +39,26 @@
  * An edge that the batch deletes and inserts again is marked in list 0, and a marked, inserted
  * entry of list 1. A scan for one pass alone runs on the graph of that pass and fills list 0.
  *
+ * **Length 5** is not enumerated. The cycles s -> t -> a -> x -> b -> s are pairs of *half paths*
+ * that meet in the middle vertex x: a forward one t -> a -> x along the out-rows, and a backward one
+ * x -> b -> s along the in-rows. With A[x] forward and C[x] backward half paths to x, the change has
+ *
+ *     sum over x of A[x] * C[x]   -   the pairs with a = b
+ *
+ * cycles. The half paths of the smaller side are counted in a table (lean_table), those of the other
+ * side look their x up in it. The pairs with a = b are walks s -> t -> a -> x -> a -> s: for every
+ * triangle s -> t -> a -> s the number of x with a -> x -> a. The in-rows are made for each pass
+ * (lean_in_degrees, lean_fill_in_rows) and are not sorted, so they are gone through and never
+ * searched. With them the shorter lengths need no collected N-(s) either:
+ *
+ * | Length | In-rows: enumerated | looked up |
+ * |---|---|---|
+ * | 3 | the shorter one of N+(t) and N-(s) | the third edge, in an out-row |
+ * | 4 | a in N+(t), then the shorter one of N+(a) and N-(s) | the last or the middle edge, likewise |
+ * | 4 | or b in N-(s), then the shorter one of N+(t) and N-(b) | likewise |
+ *
+ * Of the last two lines a change takes the one with the shorter first row.
+ *
  * **Ownership.** A cycle through several changed edges is counted for the one with the smallest
  * position only. So a search anchored at w may use an entry only if the pass did not mark it, or if
  * it is a change with a position greater than w. This is asked for every edge of the cycle except
@@ -65,6 +85,7 @@
 #include "util/row_access.cuh"
 
 #include <cstdint>
+#include <type_traits>
 
 namespace dyng::detail {
 
@@ -116,6 +137,13 @@ struct gathered_rows {
 /// The collected in-neighbours N-(s). A row has less than 2^31 entries, and lean_engine.cu refuses
 /// 2^32 of them together, so positions of 32 bits are enough.
 using lean_in_rows = gathered_rows<std::uint32_t>;
+
+/**
+ * @brief The in-rows of a whole graph: row v holds the tails u of the edges u -> v, in any order.
+ * @tparam offset_t The offset type of the graph.
+ */
+template <typename offset_t>
+using lean_graph_in_rows = gathered_rows<offset_t>;
 
 // ------------------------------------------------------------------------------------------------
 // What a kernel adds up
@@ -234,6 +262,19 @@ struct lean_pass {
   }
 
   /**
+   * @brief Look an edge up in the graph of the pass.
+   * @param[in]  from The tail.
+   * @param[in]  to   The head.
+   * @param[out] e    Its entry, if there is one.
+   * @return Whether the graph has the edge.
+   */
+  [[nodiscard]] __device__ __forceinline__ bool find(const device_vertex from,
+                                                     const device_vertex to,
+                                                     position_type& e) const {
+    return row_find<pass, graph>(rows, from, to, e);
+  }
+
+  /**
    * @brief Whether `from -> s` closes a cycle that `a` owns.
    * @param[in] a    The anchor (s is its source).
    * @param[in] from The last vertex of a walk.
@@ -242,7 +283,7 @@ struct lean_pass {
   [[nodiscard]] __device__ __forceinline__ bool closes(const lean_anchor a,
                                                        const device_vertex from) const {
     position_type e;
-    if (!row_find<pass, graph>(rows, from, a.source, e)) {
+    if (!find(from, a.source, e)) {
       return false;
     }
 #if defined(DYNG_MUTATION_CUDA_LEAN_LAST_EDGE_UNOWNED)
@@ -872,6 +913,605 @@ struct lean_index_rows {
       }
     }
     in_row[w] = last - (list == 0U ? 0U : lists.own);
+  }
+};
+
+// ------------------------------------------------------------------------------------------------
+// A bound of 5: the in-rows of the graph of the pass
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief Add to a position of the in-rows, atomically.
+ * @tparam position_t An unsigned type of 32 or 64 bits.
+ * @param[in,out] at    The position.
+ * @param[in]     value What to add (modulo the type).
+ * @return The value before.
+ */
+template <typename position_t>
+__device__ __forceinline__ position_t lean_atomic_add(position_t* at, const position_t value) {
+  if constexpr (sizeof(position_t) == sizeof(unsigned long long)) {
+    return static_cast<position_t>(atomicAdd(reinterpret_cast<unsigned long long*>(at),
+                                             static_cast<unsigned long long>(value)));
+  } else {
+    return atomicAdd(at, value);
+  }
+}
+
+/**
+ * @brief The in-degrees of a graph. A collector as lean_collector: whole warps call it with parts
+ *        of rows.
+ * @tparam rows_t A rows type.
+ */
+template <typename rows_t>
+struct lean_in_degrees {
+  using position_type = typename rows_t::position_type;  ///< entry positions
+
+  rows_t rows;             ///< the graph of the pass
+  position_type* offsets;  ///< in: zeros; out: per vertex its in-degree
+
+  /**
+   * @brief Count the entries of a part of a row for their heads.
+   * @param[in] lane  The lane.
+   * @param[in] range The positions.
+   */
+  __device__ __forceinline__ void collect(const unsigned int lane, const device_vertex /*from*/,
+                                          const row_range<position_type> range,
+                                          lean_sum& /*own*/) const {
+    for (position_type e = range.begin + static_cast<position_type>(lane); e < range.end; e += 32) {
+      lean_atomic_add(offsets + rows.id(e), position_type{1});
+    }
+  }
+};
+
+/**
+ * @brief The in-rows of a graph, filled from their ends. A collector as lean_in_degrees.
+ * @tparam rows_t A rows type with marks.
+ */
+template <typename rows_t>
+struct lean_fill_in_rows {
+  using position_type = typename rows_t::position_type;  ///< entry positions
+
+  rows_t rows;             ///< the graph of the pass
+  position_type* offsets;  ///< in: per vertex the end of its in-row; out: its begin
+  row_entry* entries;      ///< out: per entry the tail of the edge, with the mark of the edge
+
+  /**
+   * @brief Enter the edges of a part of a row at their heads.
+   * @param[in] lane  The lane.
+   * @param[in] from  The row, the tail of the edges.
+   * @param[in] range The positions.
+   */
+  __device__ __forceinline__ void collect(const unsigned int lane, const device_vertex from,
+                                          const row_range<position_type> range,
+                                          lean_sum& /*own*/) const {
+    for (position_type e = range.begin + static_cast<position_type>(lane); e < range.end; e += 32) {
+      const position_type end =
+          lean_atomic_add(offsets + rows.id(e), static_cast<position_type>(~position_type{0}));
+#if defined(DYNG_MUTATION_CUDA_LEAN_GATHER_LOSES_MARK)
+      entries[end - 1] = make_row_entry(from, false);
+#else
+      entries[end - 1] = make_row_entry(from, rows.marked(e));
+#endif
+    }
+  }
+};
+
+// ------------------------------------------------------------------------------------------------
+// A bound of 5: both sides of a cycle
+// ------------------------------------------------------------------------------------------------
+
+/// The two sides of a cycle, by the direction in which they are walked away from the anchor.
+enum lean_side : std::uint32_t {
+  lean_forward = 0U,  ///< from t along the edges: t -> a -> x, through the out-rows
+  lean_backward = 1U  ///< from s against the edges: s <- b <- x, through the in-rows
+};
+
+/**
+ * @brief A pass with the in-rows of its graph. A *pair* is a change with a first hop on one of its
+ *        sides: a in N+(t) or b in N-(s). The pairs of change w are those of the groups 2 w (forward)
+ *        and 2 w + 1 (backward).
+ * @tparam pass_t A lean_pass.
+ * @tparam in_t   The rows type of the in-rows; they need not be sorted.
+ */
+template <typename pass_t, typename in_t>
+struct lean_sides {
+  using position_type = typename pass_t::position_type;  ///< entry positions, of both kinds of rows
+  static_assert(std::is_same_v<position_type, typename in_t::position_type>,
+                "the in-rows have as many entries as the graph");
+
+  pass_t pass;  ///< the pass
+  in_t in;      ///< the in-rows of its graph
+
+  /// A step away from the anchor.
+  struct hop {
+    device_vertex vertex;  ///< where it leads
+    position_type e;  ///< its entry, in the out-row (forward) or the in-row (backward) it leaves
+  };
+
+  /**
+   * @brief Where a side starts.
+   * @param[in] a    The anchor.
+   * @param[in] side The side.
+   * @return t or s.
+   */
+  [[nodiscard]] static __device__ __forceinline__ device_vertex start(const lean_anchor a,
+                                                                      const std::uint32_t side) {
+    return side == lean_forward ? a.target : a.source;
+  }
+
+  /**
+   * @brief The number of steps that lead on from a vertex.
+   * @param[in] side The side.
+   * @param[in] v    The vertex.
+   * @return d+(v) or d-(v).
+   */
+  [[nodiscard]] __device__ __forceinline__ unsigned long long hops(const std::uint32_t side,
+                                                                   const device_vertex v) const {
+    return side == lean_forward ? pass.rows.row(v).length() : in.row(v).length();
+  }
+
+  /**
+   * @brief One of these steps.
+   * @param[in] side The side.
+   * @param[in] v    The vertex.
+   * @param[in] j    The number of the step, below hops().
+   * @return The step.
+   */
+  [[nodiscard]] __device__ __forceinline__ hop next(const std::uint32_t side, const device_vertex v,
+                                                    const unsigned long long j) const {
+    hop h;
+    if (side == lean_forward) {
+      h.e = pass.rows.row(v).begin + static_cast<position_type>(j);
+      h.vertex = pass.rows.id(h.e);
+    } else {
+      h.e = in.row(v).begin + static_cast<position_type>(j);
+      h.vertex = in.id(h.e);
+    }
+    return h;
+  }
+
+  /**
+   * @brief Whether a cycle that `a` owns may use the edge of a step.
+   * @param[in] a    The anchor.
+   * @param[in] side The side.
+   * @param[in] v    The vertex that the step leaves.
+   * @param[in] h    The step.
+   * @return As lean_pass::owned().
+   */
+  [[nodiscard]] __device__ __forceinline__ bool usable(const lean_anchor a,
+                                                       const std::uint32_t side,
+                                                       const device_vertex v, const hop h) const {
+    return side == lean_forward ? pass.usable(a, v, h.vertex, h.e)
+                                : pass.owned(a, h.vertex, v, in.marked(h.e));
+  }
+
+  /**
+   * @brief The side of a change with fewer first hops; the lengths 3 and 4 start from it.
+   * @param[in] a The anchor.
+   * @return The side, lean_forward if both have the same number.
+   */
+  [[nodiscard]] __device__ __forceinline__ std::uint32_t shorter(const lean_anchor a) const {
+    return hops(lean_forward, a.target) <= hops(lean_backward, a.source) ? lean_forward
+                                                                         : lean_backward;
+  }
+
+  /**
+   * @brief Whether the edge that is missing closes the triangle s -> t -> v -> s of a first hop.
+   * @param[in] a    The anchor.
+   * @param[in] side The side of the hop.
+   * @param[in] v    Its vertex.
+   * @return true if v -> s (forward) or t -> v (backward) exists and the anchor may use it.
+   */
+  [[nodiscard]] __device__ __forceinline__ bool closes(const lean_anchor a,
+                                                       const std::uint32_t side,
+                                                       const device_vertex v) const {
+    if (side == lean_forward) {
+      return pass.closes(a, v);
+    }
+    position_type e;
+    return pass.find(a.target, v, e) && pass.usable(a, a.target, v, e);
+  }
+
+  /**
+   * @brief How many vertices x have to be tried for the paths p -> x -> q.
+   * @param[in] p The first vertex.
+   * @param[in] q The last vertex.
+   * @return The length of the shorter one of N+(p) and N-(q).
+   */
+  [[nodiscard]] __device__ __forceinline__ unsigned long long middles(const device_vertex p,
+                                                                      const device_vertex q) const {
+    const unsigned long long a = hops(lean_forward, p);
+    const unsigned long long b = hops(lean_backward, q);
+    return a <= b ? a : b;
+  }
+
+  /**
+   * @brief Try one of them. The edge that is not in the shorter row is looked up in an out-row.
+   * @param[in] a The anchor.
+   * @param[in] p The first vertex.
+   * @param[in] q The last vertex.
+   * @param[in] j The number of the vertex, below middles().
+   * @return true if p -> x -> q exists, `a` may use both edges, and x is none of s, t, p and q.
+   */
+  [[nodiscard]] __device__ __forceinline__ bool meets(const lean_anchor a, const device_vertex p,
+                                                      const device_vertex q,
+                                                      const unsigned long long j) const {
+    const std::uint32_t side =
+        hops(lean_forward, p) <= hops(lean_backward, q) ? lean_forward : lean_backward;
+    const device_vertex from = side == lean_forward ? p : q;
+    const hop h = next(side, from, j);
+    const device_vertex x = h.vertex;
+#if defined(DYNG_MUTATION_CUDA_LEAN_PATH_NOT_SIMPLE)
+    const bool simple = x != a.source && x != p && x != q;  // t may come twice
+#else
+    const bool simple = x != a.source && x != a.target && x != p && x != q;
+#endif
+    if (!simple) {
+      return false;
+    }
+    const device_vertex tail = side == lean_forward ? x : p;
+    const device_vertex head = side == lean_forward ? q : x;
+    position_type e;
+    return pass.find(tail, head, e) && pass.usable(a, tail, head, e) && usable(a, side, from, h);
+  }
+};
+
+/**
+ * @brief Length 2, and the first hops on both sides: one call per change.
+ *
+ * A change without a hop on one of the sides lies on no cycle and gets none on the other one.
+ * @tparam sides_t A lean_sides.
+ */
+template <typename sides_t>
+struct lean_side_starts {
+  using sums_type = lean_counts;  ///< the cycles by length
+
+  sides_t sides;                   ///< the pass and its in-rows
+  bool all_lengths;                ///< false: only length 5 is counted here
+  unsigned long long* first_hops;  ///< out: d+(t) and d-(s) per change
+
+  /// @brief One change. @param[in] w Its position. @param[in,out] counts The thread's counts.
+  __device__ __forceinline__ void operator()(const std::uint32_t w, lean_counts& counts) const {
+    const lean_anchor a = sides.pass.anchor(w);
+    unsigned long long forward = 0ULL;
+    unsigned long long backward = 0ULL;
+    if (a.on_a_cycle()) {
+      forward = sides.hops(lean_forward, a.target);
+      backward = sides.hops(lean_backward, a.source);
+      if (forward == 0ULL || backward == 0ULL) {
+        forward = backward = 0ULL;
+      } else if (all_lengths && sides.pass.closes(a, a.target)) {
+        ++counts.count[2];
+      }
+    }
+    first_hops[2U * w + lean_forward] = forward;
+    first_hops[2U * w + lean_backward] = backward;
+  }
+};
+
+/**
+ * @brief Length 3, and what the pairs of a chunk of changes go on with: one call per pair (group,
+ *        first hop).
+ * @tparam sides_t A lean_sides.
+ */
+template <typename sides_t>
+struct lean_expand_sides {
+  using sums_type = lean_counts;  ///< the cycles by length
+
+  sides_t sides;                 ///< the pass and its in-rows
+  bool all_lengths;              ///< false: only length 5 is counted here
+  std::uint32_t first;           ///< the first change of the chunk
+  std::uint32_t* pair_group;     ///< out: the group of each pair, 2 w + side
+  device_vertex* pair_vertex;    ///< out: its first hop, a or b
+  unsigned long long* halves;    ///< out: the half paths of the pair, 0 if the change may not use
+                                 ///< its first edge
+  unsigned long long* searches;  ///< out: the elements of lean_search_sides
+  unsigned long long* per_side;  ///< in: zeros; out: the half paths per change and side
+
+  /**
+   * @brief One pair.
+   * @param[in]     group  The change and the side.
+   * @param[in]     j      The number of the first hop.
+   * @param[in]     index  Where the pair is written.
+   * @param[in,out] counts The thread's counts.
+   */
+  __device__ __forceinline__ void operator()(const std::uint32_t group, const unsigned long long j,
+                                             const unsigned long long index,
+                                             lean_counts& counts) const {
+    const std::uint32_t side = group & 1U;
+    const lean_anchor a = sides.pass.anchor(group >> 1U);
+    const device_vertex from = sides_t::start(a, side);
+    const auto h = sides.next(side, from, j);
+    const device_vertex v = h.vertex;
+    const bool walked = v != a.source && v != a.target && sides.usable(a, side, from, h);
+    const unsigned long long number = walked ? sides.hops(side, v) : 0ULL;
+    unsigned long long search = 0ULL;
+    if (walked && side == sides.shorter(a)) {
+      if (all_lengths) {
+        search = side == lean_forward ? sides.middles(v, a.source) : sides.middles(a.target, v);
+      }
+      if (sides.closes(a, side, v)) {
+        if (all_lengths) {
+          ++counts.count[3];
+        }
+        search += sides.middles(v, v);
+      }
+    }
+    pair_group[index] = group;
+    pair_vertex[index] = v;
+    halves[index] = number;
+    searches[index] = search;
+    if (number != 0ULL) {
+      atomicAdd(per_side + (group - 2U * first), number);
+    }
+  }
+};
+
+/**
+ * @brief Length 4, and the pairs of half paths with a = b, which are no cycles of length 5: one call
+ *        per vertex that is tried for a pair (lean_sides::meets()). The first ones are for length 4,
+ *        those after them for the triangle of the pair, if it has one.
+ * @tparam sides_t A lean_sides.
+ */
+template <typename sides_t>
+struct lean_search_sides {
+  using sums_type = lean_counts;  ///< the cycles by length
+
+  sides_t sides;                     ///< the pass and its in-rows
+  bool all_lengths;                  ///< false: only length 5 is counted here
+  const std::uint32_t* pair_group;   ///< the group of each pair (lean_expand_sides)
+  const device_vertex* pair_vertex;  ///< its first hop
+
+  /**
+   * @brief One vertex.
+   * @param[in]     pair   The pair.
+   * @param[in]     j      The number of the vertex.
+   * @param[in,out] counts The thread's counts.
+   */
+  __device__ __forceinline__ void operator()(const std::uint32_t pair, unsigned long long j,
+                                             const unsigned long long /*index*/,
+                                             lean_counts& counts) const {
+    const std::uint32_t group = pair_group[pair];
+    const lean_anchor a = sides.pass.anchor(group >> 1U);
+    const device_vertex v = pair_vertex[pair];
+    if (all_lengths) {
+      const bool forward = (group & 1U) == lean_forward;
+      const device_vertex p = forward ? v : a.target;
+      const device_vertex q = forward ? a.source : v;
+      const unsigned long long longer = sides.middles(p, q);
+      if (j < longer) {
+        if (sides.meets(a, p, q, j)) {
+          ++counts.count[4];
+        }
+        return;
+      }
+      j -= longer;
+    }
+#if !defined(DYNG_MUTATION_CUDA_LEAN_NO_EQUAL_MIDDLE)
+    if (sides.meets(a, v, v, j)) {
+      --counts.count[5];  // the sum of all threads is what counts, and that is not negative
+    }
+#endif
+  }
+};
+
+// ------------------------------------------------------------------------------------------------
+// A bound of 5: the tables of half paths
+// ------------------------------------------------------------------------------------------------
+
+/**
+ * @brief The side of each change that fills its table, one call per pair of a chunk: the one with
+ *        fewer half paths. A change with none on one side has no cycle of length 5 and needs none.
+ */
+struct lean_choose_sides {
+  std::uint32_t first;                 ///< the first change of the chunk
+  const std::uint32_t* pair_group;     ///< the group of each pair (lean_expand_sides)
+  const unsigned long long* per_side;  ///< the half paths per change and side
+  unsigned long long* halves;  ///< in: the half paths of the pair; out: those that fill a table
+  unsigned long long* probes;  ///< out: those that are looked up in one
+
+  /// @brief One pair. @param[in] i Its number in the chunk.
+  __device__ __forceinline__ void operator()(const unsigned long long i) const {
+    const std::uint32_t group = pair_group[i];
+    const unsigned long long* both = per_side + 2ULL * ((group >> 1U) - first);
+    const unsigned long long forward = both[lean_forward];
+    const unsigned long long backward = both[lean_backward];
+    const unsigned long long number = halves[i];
+    const bool used = forward != 0ULL && backward != 0ULL;
+    const bool fills = (group & 1U) == (forward <= backward ? lean_forward : lean_backward);
+    halves[i] = used && fills ? number : 0ULL;
+    probes[i] = used && !fills ? number : 0ULL;
+  }
+};
+
+/**
+ * @brief The slots of the table of each change, one call per change of a chunk: two per half path
+ *        that fills it, but never more than one per vertex.
+ */
+struct lean_size_tables {
+  const unsigned long long* per_side;  ///< the half paths per change and side
+  std::uint32_t vertex_count;          ///< the vertices of the graph
+  unsigned long long* slots;           ///< out: the slots per change
+
+  /// @brief One change. @param[in] i Its number in the chunk.
+  __device__ __forceinline__ void operator()(const unsigned long long i) const {
+    const unsigned long long forward = per_side[2ULL * i + lean_forward];
+    const unsigned long long backward = per_side[2ULL * i + lean_backward];
+    const unsigned long long number = 2ULL * (forward <= backward ? forward : backward);
+    slots[i] = number < vertex_count ? number : vertex_count;
+  }
+};
+
+/**
+ * @brief Where the changes of a chunk begin in three prefix sums, one call per change and one for
+ *        the end: what the host needs to divide a chunk among several tables.
+ */
+struct lean_cut_tables {
+  const unsigned long long* first_hops;  ///< the prefix sum of the groups, from the chunk's first
+  unsigned long long first_pair;         ///< the number of the first pair of the chunk
+  const unsigned long long* slots;       ///< prefix sum over the changes: the slots
+  const unsigned long long* fills;       ///< prefix sum over the pairs: what fills the tables
+  const unsigned long long* probes;      ///< prefix sum over the pairs: what is looked up
+  unsigned long long* cuts;              ///< out: three numbers per change
+
+  /// @brief One change. @param[in] i Its number in the chunk, or the number of changes.
+  __device__ __forceinline__ void operator()(const unsigned long long i) const {
+    const unsigned long long pair = first_hops[2ULL * i] - first_pair;
+    cuts[3ULL * i] = slots[i];
+    cuts[3ULL * i + 1ULL] = fills[pair];
+    cuts[3ULL * i + 2ULL] = probes[pair];
+  }
+};
+
+/**
+ * @brief The tables of consecutive changes in one array: per change the number of half paths to each
+ *        middle vertex x.
+ *
+ * A slot is one word, x + 1 in the low half (0: free) and the number in the high half. The table of
+ * a change is searched from the hash of x on. It is never more than half full. If a change has at
+ * least half as many half paths as the graph has vertices, its table has a slot for every vertex and
+ * nothing is hashed. A change whose table is larger than the array is counted in *parts*: each part
+ * has a slot for every vertex of an interval and sees the half paths into it alone.
+ */
+struct lean_table {
+  unsigned long long* words;        ///< the slots, all zero before the first add()
+  const unsigned long long* slots;  ///< prefix sum over the changes of the chunk: their slots
+  unsigned long long base;          ///< the slots of the changes before the first one in the array
+  std::uint32_t vertex_count;       ///< the vertices of the graph
+  std::uint32_t part_first = 0;     ///< the first vertex of the part
+  std::uint32_t part_size = 0;      ///< its vertices; 0: the tables are whole
+
+  /// @brief Whether this part counts a vertex. @param[in] x The vertex. @return Whether it does.
+  [[nodiscard]] __device__ __forceinline__ bool has(const device_vertex x) const {
+    return part_size == 0U || x - part_first < part_size;  // a vertex before the part wraps
+  }
+
+  /// The search for a vertex.
+  struct place {
+    unsigned long long begin;  ///< the first slot of the table
+    std::uint32_t size;        ///< its slots
+    std::uint32_t at;          ///< the slot that is looked at, below `size`
+
+    /// Go on to the next slot.
+    __device__ __forceinline__ void step() {
+      at = at + 1U == size ? 0U : at + 1U;
+    }
+  };
+
+  /**
+   * @brief Where the search for a vertex starts.
+   * @param[in] change The number of the change in the chunk.
+   * @param[in] x      The vertex; the part has it.
+   * @return The place.
+   */
+  [[nodiscard]] __device__ __forceinline__ place find(const std::uint32_t change,
+                                                      const device_vertex x) const {
+    if (part_size != 0U) {
+      return {0ULL, part_size, x - part_first};
+    }
+    const unsigned long long begin = row_load(slots + change);
+    const auto size = static_cast<std::uint32_t>(row_load(slots + change + 1) - begin);
+    if (size == vertex_count) {
+      return {begin - base, size, x};
+    }
+    std::uint32_t hash = x;  // the finalizer of MurmurHash3
+    hash = (hash ^ (hash >> 16U)) * 0x85EBCA6BU;
+    hash = (hash ^ (hash >> 13U)) * 0xC2B2AE35U;
+    hash ^= hash >> 16U;
+    return {begin - base, size, __umulhi(hash, size)};
+  }
+
+  /**
+   * @brief Count a half path.
+   * @param[in] change The number of the change in the chunk.
+   * @param[in] x      Its middle vertex.
+   */
+  __device__ __forceinline__ void add(const std::uint32_t change, const device_vertex x) const {
+    const unsigned int key = x + 1U;
+    place p = find(change, x);
+    while (true) {
+      auto* slot = reinterpret_cast<unsigned int*>(words + p.begin + p.at);
+      unsigned int held = *slot;
+      if (held == 0U) {
+        held = atomicCAS(slot, 0U, key);
+      }
+      if (held == 0U || held == key) {
+        atomicAdd(slot + 1, 1U);
+        return;
+      }
+      p.step();
+    }
+  }
+
+  /**
+   * @brief The number of half paths, once all have been added.
+   * @param[in] change The number of the change in the chunk.
+   * @param[in] x      Their middle vertex.
+   * @return How often add() was called.
+   */
+  [[nodiscard]] __device__ __forceinline__ std::uint32_t count(const std::uint32_t change,
+                                                               const device_vertex x) const {
+    const unsigned int key = x + 1U;
+    place p = find(change, x);
+    while (true) {
+      const unsigned long long word = row_load(words + p.begin + p.at);
+      const auto held = static_cast<unsigned int>(word);
+      if (held == key) {
+        return static_cast<std::uint32_t>(word >> 32U);
+      }
+      if (held == 0U) {
+        return 0U;
+      }
+      p.step();
+    }
+  }
+};
+
+/**
+ * @brief The half paths of one side of each change: one call per half path. They fill the tables, or
+ *        they look their middle vertex up and count length 5, the pairs with a = b included.
+ * @tparam sides_t A lean_sides.
+ * @tparam fills   Whether they fill the tables.
+ */
+template <typename sides_t, bool fills>
+struct lean_half_paths {
+  using sums_type = lean_counts;  ///< the cycles by length
+
+  sides_t sides;                     ///< the pass and its in-rows
+  lean_table table;                  ///< the tables
+  std::uint32_t first;               ///< the first change of the chunk
+  const std::uint32_t* pair_group;   ///< the group of each pair (lean_expand_sides)
+  const device_vertex* pair_vertex;  ///< its first hop
+
+  /**
+   * @brief One half path.
+   * @param[in]     pair   The pair.
+   * @param[in]     j      The number of its second hop.
+   * @param[in,out] counts The thread's counts.
+   */
+  __device__ __forceinline__ void operator()(const std::uint32_t pair, const unsigned long long j,
+                                             const unsigned long long /*index*/,
+                                             lean_counts& counts) const {
+    const std::uint32_t group = pair_group[pair];
+    const std::uint32_t side = group & 1U;
+    const lean_anchor a = sides.pass.anchor(group >> 1U);
+    const device_vertex v = pair_vertex[pair];
+    const auto h = sides.next(side, v, j);
+    const device_vertex x = h.vertex;
+    if (x == a.source || x == a.target || x == v || !table.has(x)) {
+      return;
+    }
+    const std::uint32_t change = a.position - first;
+    if constexpr (fills) {
+      if (sides.usable(a, side, v, h)) {
+        table.add(change, x);
+      }
+    } else {
+      const std::uint32_t others = table.count(change, x);
+      if (others != 0U && sides.usable(a, side, v, h)) {
+        counts.count[5] += others;
+      }
+    }
   }
 };
 

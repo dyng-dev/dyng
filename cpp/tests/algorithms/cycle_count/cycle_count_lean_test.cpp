@@ -8,10 +8,11 @@
  *   - Counts: after every batch of a random chain the histogram equals the brute-force count, the
  *     sequential update and the fused engine, for both offset types, with and without weights,
  *     under every batch semantics (batches merged on the device and on the host), with new
- *     vertices, edges deleted and inserted again, kept self-loops, hubs and dense blocks.
- *     Every chain runs by walks, by one scan for both passes and by scans per pass.
- *   - The split of the work: the same counts with chunks, hit buffers and long rows so small that
- *     every loop runs more than once; the engine's counters say that it did.
+ *     vertices, edges deleted and inserted again, kept self-loops, hubs and dense blocks. The
+ *     bounds are 2 to 5. Every chain runs by walks, by one scan for both passes, by scans per pass
+ *     and as the engine chooses, which at a bound of 5 is with the in-rows of the graph.
+ *   - The split of the work: the same counts with chunks, hit buffers, tables and long rows so
+ *     small that every loop runs more than once; the engine's counters say that it did.
  *   - The choice between walks and a scan: the work it is based on, both sides of the rule, and
  *     equal counts on both.
  *   - The engine as a part of the library: several results of one batch, two streams, a change of
@@ -106,13 +107,35 @@ cycle_count_lean_knobs on_path(cycle_count_lean_path path) {
   return knobs;
 }
 
-/// The three paths with the default sizes.
+/// The three paths that can be forced, with the default sizes.
 const std::vector<lean_way>& every_path() {
   static const std::vector<lean_way> ways = {
       {"walk", on_path(cycle_count_lean_path::walk)},
       {"scan", on_path(cycle_count_lean_path::scan)},
       {"scan per pass", on_path(cycle_count_lean_path::scan_per_pass)}};
   return ways;
+}
+
+/// The same and the choice of the engine.
+const std::vector<lean_way>& every_way() {
+  static const std::vector<lean_way> ways = [] {
+    std::vector<lean_way> all = every_path();
+    all.push_back({"automatic", {}});
+    return all;
+  }();
+  return ways;
+}
+
+/// The path that a way takes on a small graph, where the engine never chooses a scan, for a device
+/// bound of `length` and a batch that changes something.
+cycle_count_lean_path expected_path(const lean_way& way, std::int64_t length) {
+  if (length < 3) {
+    return cycle_count_lean_path::walk;  // there is no last edge to find
+  }
+  if (way.knobs.path != cycle_count_lean_path::automatic) {
+    return way.knobs.path;
+  }
+  return length < 5 ? cycle_count_lean_path::walk : cycle_count_lean_path::in_rows;
 }
 
 cycle_count_lean_knobs& knobs_of(cycle_count::result& r) {
@@ -312,9 +335,22 @@ class engine_chain {
     const cycle_count_lean_counters& did = counters_of(run.r);
     const cycle_count_lean_knobs& knobs = cycle_count_access::state(run.r).lean_knobs;
     // The bound of the device: no cycle is longer than the graph has vertices.
-    const bool searched =
-        std::min<std::int64_t>(k_, run.g.num_vertices()) > 2 && s.deletions + s.insertions > 0;
+    const std::int64_t length = std::min<std::int64_t>(k_, run.g.num_vertices());
+    const bool searched = length > 2 && s.deletions + s.insertions > 0;
     const std::int64_t passes = (s.deletions > 0 ? 1 : 0) + (s.insertions > 0 ? 1 : 0);
+    if (length == 5) {
+      EXPECT_EQ(did.in_row_builds, passes);
+    } else if (k_ < 5) {  // else the batch may name a fifth vertex that the graph did not get
+      EXPECT_EQ(did.in_row_builds, 0);
+      EXPECT_EQ(did.tables, 0);
+    }
+    if (knobs.path == cycle_count_lean_path::automatic) {
+      if (searched && (length == 5 || k_ < 5)) {
+        EXPECT_EQ(did.path, expected_path({run.name, knobs}, length));
+      }
+      EXPECT_EQ(did.scans, 0);
+      return;
+    }
     if (!searched || knobs.path == cycle_count_lean_path::walk) {
       if (!searched && did.path != cycle_count_lean_path::walk) {
         return;  // the batch names a vertex that the graph did not get, so the bound was longer
@@ -377,11 +413,9 @@ TYPED_TEST_SUITE(CycleCountLeanTyped, graph_types, graph_names);
 // ---- the counts ---------------------------------------------------------------------------------
 
 TYPED_TEST(CycleCountLeanTyped, RandomChainsMatchTheOtherCounters) {
-  std::vector<lean_way> ways = every_path();
-  ways.push_back({"automatic", {}});
   for (const auto& [name, props] : every_semantics()) {
     SCOPED_TRACE(name);
-    for (const std::uint64_t seed : test_seeds(90210, 9)) {
+    for (const std::uint64_t seed : test_seeds(90210, 12)) {
       SCOPED_TRACE(seed_trace(seed));
       std::mt19937_64 rng(seed);
       // Sparse, medium, dense, and with one or two hubs.
@@ -393,9 +427,9 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsMatchTheOtherCounters) {
           edges.emplace_back(edges[i].second, edges[i].first);
         }
       }
-      const int k = 2 + static_cast<int>(seed % 3);
+      const int k = 2 + static_cast<int>(seed % 4);
       SCOPED_TRACE(::testing::Message() << "k=" << k);
-      engine_chain<TypeParam> chain(this->cuda_, spec.vertex_count, edges, props, k, ways);
+      engine_chain<TypeParam> chain(this->cuda_, spec.vertex_count, edges, props, k, every_way());
       for (const batch_kind kind : every_kind) {
         SCOPED_TRACE(::testing::Message() << "batch kind " << static_cast<int>(kind));
         chain.step(kind, rng);
@@ -409,10 +443,10 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsMatchTheOtherCounters) {
 TYPED_TEST(CycleCountLeanTyped, AllEdgesOfADenseGraphAtOnce) {
   for (const auto& props :
        {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
-    for (const int k : {2, 3, 4}) {
+    for (const int k : {2, 3, 4, 5}) {
       SCOPED_TRACE(::testing::Message() << "k=" << k << " as_sets=" << props.semantics.as_sets);
       const std::vector<cc_edge> edges = complete_graph(10);
-      engine_chain<TypeParam> chain(this->cuda_, 10, edges, props, k, every_path());
+      engine_chain<TypeParam> chain(this->cuda_, 10, edges, props, k, every_way());
       chain.step(cc_batch<typename TypeParam::weight_type>(edges, {}));
       chain.step(cc_batch<typename TypeParam::weight_type>({}, edges));
       chain.step(cc_batch<typename TypeParam::weight_type>(edges, edges));
@@ -420,98 +454,120 @@ TYPED_TEST(CycleCountLeanTyped, AllEdgesOfADenseGraphAtOnce) {
   }
 }
 
-TEST_F(CycleCountLean, EveryPairOfChangesOfASmallGraph) {
-  const std::vector<cc_edge> edges = complete_graph(4);
-  const graph_u base = cc_graph<graph_u>(seq_, 4, edges);
-  const hist whole = cc_counts(cycle_count::compute(seq_, base, with(engine::automatic, 4)));
-  ASSERT_EQ(whole, (hist{0, 0, 6, 8, 6}));  // the cycles of the complete graph on 4 vertices
-  ASSERT_EQ(whole, complete_counts(4, 4));
-  for (const lean_way& way : every_path()) {
-    SCOPED_TRACE(way.name);
-    graph_u g = cc_graph<graph_u>(cuda_, 4, edges);
-    cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, 4));
-    knobs_of(r) = way.knobs;
-    for (std::size_t i = 0; i < edges.size(); ++i) {
-      for (std::size_t j = i + 1; j < edges.size(); ++j) {
-        SCOPED_TRACE(::testing::Message() << "edges " << i << " and " << j);
-        std::vector<cc_edge> rest = edges;
-        rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(j));
-        rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(i));
-        const hist without = dyng::test::cc_brute(seq_, cc_graph<graph_u>(seq_, 4, rest), 4);
-        const std::vector<cc_edge> pair = {edges[i], edges[j]};
-        (void)cycle_count::update(cuda_, g, cc_batch<unweighted>(pair, {}).view(), r);
-        EXPECT_EQ(cc_counts(r), without);
-        (void)cycle_count::update(cuda_, g, cc_batch<unweighted>({}, pair).view(), r);
-        EXPECT_EQ(cc_counts(r), whole);
-        // One of them goes and the other one is replaced: the first list and the second one
-        // overlap.
-        const cycle_count::stats s =
-            cycle_count::update(cuda_, g, cc_batch<unweighted>(pair, {pair[0]}).view(), r);
-        EXPECT_EQ(s.deletions, 2);
-        EXPECT_EQ(s.insertions, 1);
-        rest.push_back(pair[0]);
-        EXPECT_EQ(cc_counts(r), dyng::test::cc_brute(seq_, cc_graph<graph_u>(seq_, 4, rest), 4));
-        (void)cycle_count::update(cuda_, g, cc_batch<unweighted>({}, {pair[1]}).view(), r);
-        EXPECT_EQ(cc_counts(r), whole);
-      }
+/// Every pair of edges of the complete graph on n vertices is deleted, inserted again, and changed so
+/// that both lists of the batch have work, with the bound n.
+void check_every_pair(const resources& cuda, std::int32_t n, const lean_way& way) {
+  const resources seq = resources::sequential();
+  const std::vector<cc_edge> edges = complete_graph(n);
+  const hist whole = complete_counts(static_cast<std::uint64_t>(n), n);
+  graph_u g = cc_graph<graph_u>(cuda, n, edges);
+  cycle_count::result r = cycle_count::compute(cuda, g, with(engine::lean, n));
+  knobs_of(r) = way.knobs;
+  ASSERT_EQ(cc_counts(r), whole);
+  for (std::size_t i = 0; i < edges.size(); ++i) {
+    for (std::size_t j = i + 1; j < edges.size(); ++j) {
+      SCOPED_TRACE(::testing::Message() << "edges " << i << " and " << j);
+      std::vector<cc_edge> rest = edges;
+      rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(j));
+      rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(i));
+      const hist without = dyng::test::cc_brute(seq, cc_graph<graph_u>(seq, n, rest), n);
+      const std::vector<cc_edge> pair = {edges[i], edges[j]};
+      (void)cycle_count::update(cuda, g, cc_batch<unweighted>(pair, {}).view(), r);
+      EXPECT_EQ(cc_counts(r), without);
+      EXPECT_EQ(counters_of(r).path, expected_path(way, n));
+      (void)cycle_count::update(cuda, g, cc_batch<unweighted>({}, pair).view(), r);
+      EXPECT_EQ(cc_counts(r), whole);
+      // One of them goes and the other one is replaced: the first list and the second one overlap.
+      const cycle_count::stats s =
+          cycle_count::update(cuda, g, cc_batch<unweighted>(pair, {pair[0]}).view(), r);
+      EXPECT_EQ(s.deletions, 2);
+      EXPECT_EQ(s.insertions, 1);
+      rest.push_back(pair[0]);
+      EXPECT_EQ(cc_counts(r), dyng::test::cc_brute(seq, cc_graph<graph_u>(seq, n, rest), n));
+      (void)cycle_count::update(cuda, g, cc_batch<unweighted>({}, {pair[1]}).view(), r);
+      EXPECT_EQ(cc_counts(r), whole);
     }
   }
+}
+
+TEST_F(CycleCountLean, EveryPairOfChangesOfASmallGraph) {
+  ASSERT_EQ(complete_counts(4, 4), (hist{0, 0, 6, 8, 6}));
+  for (const lean_way& way : every_path()) {
+    SCOPED_TRACE(way.name);
+    check_every_pair(cuda_, 4, way);
+  }
+}
+
+// The 190 pairs of the complete graph on 5 vertices, whose longest cycles have 5: every way in which
+// two changes can lie on one of them.
+TEST_F(CycleCountLean, EveryPairOfChangesOnCyclesOfFive) {
+  ASSERT_EQ(complete_counts(5, 5), (hist{0, 0, 10, 20, 30, 24}));
+  check_every_pair(cuda_, 5, {"automatic", {}});
 }
 
 // Rows longer than the pieces that the warps take, between rows of one or two entries and empty
 // ones.
 TEST_F(CycleCountLean, HubsAndEmptyRows) {
-  constexpr std::int32_t n = 4000;
-  std::set<cc_edge> edges;
-  std::mt19937_64 rng(5);
-  for (std::int32_t v = 2; v < n; ++v) {
-    if (v % 7 == 0) {
-      continue;  // no out-edges
+  for (const int k : {3, 4, 5}) {
+    SCOPED_TRACE(::testing::Message() << "k=" << k);
+    // At a bound of 5 the host walks through both hubs, so they are smaller there.
+    const std::int32_t n = k == 5 ? 1500 : 4000;
+    std::set<cc_edge> edges;
+    std::mt19937_64 rng(5);
+    for (std::int32_t v = 2; v < n; ++v) {
+      if (v % 7 == 0) {
+        continue;  // no out-edges
+      }
+      edges.emplace(0, v);
+      edges.emplace(v, static_cast<std::int32_t>(rng() % 2));
+      edges.emplace(v, static_cast<std::int32_t>(2 + rng() % static_cast<std::uint64_t>(n - 2)));
+      if (v % 3 == 0) {
+        edges.emplace(1, v);
+      }
     }
-    edges.emplace(0, v);
-    edges.emplace(v, static_cast<std::int32_t>(rng() % 2));
-    edges.emplace(v, static_cast<std::int32_t>(2 + rng() % (n - 2)));
-    if (v % 3 == 0) {
-      edges.emplace(1, v);
+    const std::vector<cc_edge> list(edges.begin(), edges.end());
+    graph_u32 gs = cc_graph<graph_u32>(seq_, n, list);
+    cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
+    std::vector<graph_u32> graphs;
+    std::vector<cycle_count::result> results;
+    for (const lean_way& way : every_way()) {
+      graphs.push_back(cc_graph<graph_u32>(cuda_, n, list));
+      results.push_back(cycle_count::compute(cuda_, graphs.back(), with(engine::lean, k)));
+      knobs_of(results.back()) = way.knobs;
     }
-  }
-  const std::vector<cc_edge> list(edges.begin(), edges.end());
-  for (const lean_way& way : every_path()) {
-    for (const int k : {3, 4}) {
-      SCOPED_TRACE(::testing::Message() << way.name << " k=" << k);
-      graph_u32 g = cc_graph<graph_u32>(cuda_, n, list);
-      graph_u32 gs = cc_graph<graph_u32>(seq_, n, list);
-      cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, k));
-      cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
-      knobs_of(r) = way.knobs;
-      for (int step = 0; step < 3; ++step) {
-        std::vector<cc_edge> deletions;
-        std::vector<cc_edge> insertions;
-        for (int i = 0; i < 12; ++i) {
-          const auto u = static_cast<std::int32_t>(2 + rng() % (n - 2));
-          const auto v = static_cast<std::int32_t>(2 + rng() % (n - 2));
-          deletions.push_back(list[rng() % list.size()]);
-          deletions.emplace_back(u, static_cast<std::int32_t>(i % 2));  // into a hub
-          insertions.emplace_back(v, static_cast<std::int32_t>(i % 2));
-          insertions.emplace_back(static_cast<std::int32_t>(i % 2),
-                                  7 * (1 + i));  // to an empty row
-        }
-        const batch_u b = cc_batch<unweighted>(deletions, insertions);
-        const cycle_count::stats s = cycle_count::update(cuda_, g, b.view(), r);
-        const cycle_count::stats q = cycle_count::update(seq_, gs, b.view(), rs);
-        EXPECT_EQ(cc_counts(r), cc_counts(rs)) << "step " << step;
+    for (int step = 0; step < 3; ++step) {
+      SCOPED_TRACE(::testing::Message() << "step " << step);
+      std::vector<cc_edge> deletions;
+      std::vector<cc_edge> insertions;
+      for (int i = 0; i < 12; ++i) {
+        const auto u = static_cast<std::int32_t>(2 + rng() % static_cast<std::uint64_t>(n - 2));
+        const auto v = static_cast<std::int32_t>(2 + rng() % static_cast<std::uint64_t>(n - 2));
+        deletions.push_back(list[rng() % list.size()]);
+        deletions.emplace_back(u, static_cast<std::int32_t>(i % 2));  // into a hub
+        insertions.emplace_back(v, static_cast<std::int32_t>(i % 2));
+        insertions.emplace_back(static_cast<std::int32_t>(i % 2), 7 * (1 + i));  // to an empty row
+      }
+      const batch_u b = cc_batch<unweighted>(deletions, insertions);
+      const cycle_count::stats q = cycle_count::update(seq_, gs, b.view(), rs);
+      EXPECT_GT(q.cycles_added + q.cycles_removed, 0U);
+      for (std::size_t i = 0; i < graphs.size(); ++i) {
+        const lean_way& way = every_way()[i];
+        SCOPED_TRACE(way.name);
+        const cycle_count::stats s = cycle_count::update(cuda_, graphs[i], b.view(), results[i]);
+        EXPECT_EQ(cc_counts(results[i]), cc_counts(rs));
         EXPECT_EQ(s.cycles_added, q.cycles_added);
         EXPECT_EQ(s.cycles_removed, q.cycles_removed);
-        EXPECT_GT(q.cycles_added + q.cycles_removed, 0U);
-        // The row of vertex 0 is longer than hub_entries, that of vertex 1 a little.
-        EXPECT_EQ(counters_of(r).hub_pieces > 0, way.knobs.path != cycle_count_lean_path::walk);
+        // The row of vertex 0 is longer than hub_entries.
+        const bool scans = way.knobs.path == cycle_count_lean_path::scan ||
+                           way.knobs.path == cycle_count_lean_path::scan_per_pass;
+        EXPECT_EQ(counters_of(results[i]).hub_pieces > 0, scans);
       }
     }
   }
 }
 
 TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdate) {
-  for (const std::uint64_t seed : test_seeds(31415, 8)) {
+  for (const std::uint64_t seed : test_seeds(31415, 9)) {
     std::mt19937_64 rng(seed);
     SCOPED_TRACE(seed_trace(seed));
     dyng::test::cc_spec spec;
@@ -519,12 +575,13 @@ TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdat
     spec.edge_probability =
         (2.0 + static_cast<double>(rng() % 8)) / static_cast<double>(spec.vertex_count);
     const std::vector<cc_edge> edges = dyng::test::cc_random_edges(spec, rng);
-    const int k = 3 + static_cast<int>(seed % 2);
+    const int k = 3 + static_cast<int>(seed % 3);
+    SCOPED_TRACE(::testing::Message() << "k=" << k);
     graph_u32 gs = cc_graph<graph_u32>(seq_, spec.vertex_count, edges);
     cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
     std::vector<graph_u32> graphs;
     std::vector<cycle_count::result> results;
-    for (const lean_way& way : every_path()) {
+    for (const lean_way& way : every_way()) {
       graphs.push_back(cc_graph<graph_u32>(cuda_, spec.vertex_count, edges));
       results.push_back(cycle_count::compute(cuda_, graphs.back(), with(engine::lean, k)));
       knobs_of(results.back()) = way.knobs;
@@ -538,8 +595,8 @@ TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdat
       (void)cycle_count::update(seq_, gs, b.view(), rs);
       for (std::size_t i = 0; i < graphs.size(); ++i) {
         (void)cycle_count::update(cuda_, graphs[i], b.view(), results[i]);
-        EXPECT_EQ(cc_counts(results[i]), cc_counts(rs)) << every_path()[i].name << " step " << step;
-        EXPECT_EQ(counters_of(results[i]).path, every_path()[i].knobs.path);
+        EXPECT_EQ(cc_counts(results[i]), cc_counts(rs)) << every_way()[i].name << " step " << step;
+        EXPECT_EQ(counters_of(results[i]).path, expected_path(every_way()[i], k));
       }
     }
     for (const graph_u32& g : graphs) {
@@ -548,14 +605,22 @@ TEST_F(CycleCountLean, GeneratedBatchesOnLargerGraphsAgreeWithTheSequentialUpdat
   }
 }
 
-// More walks than the device runs at a time: 300,000 vertices, 20,000 deletions and as many
-// insertions; then the inverse batch, which gives the first histogram back. The batch and its
-// inverse take turns, each time with other paths and sizes.
-TEST_F(CycleCountLean, ALargeBatchAndItsInverse) {
-  constexpr std::int32_t n = 300000;
+/// A graph on 300,000 vertices with near neighbours, 20,000 of its edges, and as many edges that it
+/// does not have: these reach further than any of its own, so the batch that deletes the ones and
+/// inserts the others has the batch with its lists exchanged as its inverse.
+struct large_example {
+  std::int32_t n = 300000;       ///< the vertices
+  std::vector<cc_edge> edges;    ///< the edges of the graph
+  std::vector<cc_edge> removed;  ///< the deletions of the batch
+  std::vector<cc_edge> added;    ///< its insertions
+};
+
+large_example make_large_example() {
+  large_example out;
+  const std::int32_t n = out.n;
   std::mt19937_64 rng(99);
   std::uniform_int_distribution<std::int32_t> vertex(0, n - 1);
-  std::vector<cc_edge> pairs;
+  std::vector<cc_edge>& pairs = out.edges;
   pairs.reserve(6 * static_cast<std::size_t>(n));
   for (std::int32_t i = 0; i < 3 * n; ++i) {
     const std::int32_t u = vertex(rng);
@@ -565,14 +630,6 @@ TEST_F(CycleCountLean, ALargeBatchAndItsInverse) {
   }
   std::sort(pairs.begin(), pairs.end());
   pairs.erase(std::unique(pairs.begin(), pairs.end()), pairs.end());
-  graph_u32 g = cc_graph<graph_u32>(cuda_, n, pairs);
-  graph_u32 gs = cc_graph<graph_u32>(seq_, n, pairs);
-  cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, 4));
-  cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, 4));
-  const hist before = cc_counts(r);
-  ASSERT_EQ(before, cc_counts(rs));
-  // The deletions are edges, and the insertions reach further than any edge of the graph, so the
-  // inverse of the batch is the batch with its lists exchanged.
   std::set<cc_edge> deletions;
   std::set<cc_edge> insertions;
   while (deletions.size() < 20000) {
@@ -582,10 +639,23 @@ TEST_F(CycleCountLean, ALargeBatchAndItsInverse) {
     const std::int32_t u = vertex(rng);
     insertions.emplace(u, (u + 7 + static_cast<std::int32_t>(rng() % 3)) % n);
   }
-  const std::vector<cc_edge> removed(deletions.begin(), deletions.end());
-  const std::vector<cc_edge> added(insertions.begin(), insertions.end());
-  const batch_u batch = cc_batch<unweighted>(removed, added);
-  const batch_u back = cc_batch<unweighted>(added, removed);
+  out.removed.assign(deletions.begin(), deletions.end());
+  out.added.assign(insertions.begin(), insertions.end());
+  return out;
+}
+
+// More walks than the device runs at a time; then the inverse batch, which gives the first histogram
+// back. The batch and its inverse take turns, each time with other paths and sizes.
+TEST_F(CycleCountLean, ALargeBatchAndItsInverse) {
+  const large_example example = make_large_example();
+  graph_u32 g = cc_graph<graph_u32>(cuda_, example.n, example.edges);
+  graph_u32 gs = cc_graph<graph_u32>(seq_, example.n, example.edges);
+  cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, 4));
+  cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, 4));
+  const hist before = cc_counts(r);
+  ASSERT_EQ(before, cc_counts(rs));
+  const batch_u batch = cc_batch<unweighted>(example.removed, example.added);
+  const batch_u back = cc_batch<unweighted>(example.added, example.removed);
   const cycle_count::stats q = cycle_count::update(seq_, gs, batch.view(), rs);
   const hist after = cc_counts(rs);
   EXPECT_NE(after, before);
@@ -632,6 +702,73 @@ TEST_F(CycleCountLean, ALargeBatchAndItsInverse) {
   }
 }
 
+// The same with a bound of 5: tables that hold the half paths of thousands of changes, and tables
+// that the changes share in turns.
+TEST_F(CycleCountLean, ALargeBatchOnCyclesOfFiveAndItsInverse) {
+  const large_example example = make_large_example();
+  graph_u32 g = cc_graph<graph_u32>(cuda_, example.n, example.edges);
+  cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, 5));
+  const hist before = cc_counts(r);
+  // The host need not count the whole graph: it starts from the histogram of the static counter.
+  graph_u32 gs = g.clone(seq_);
+  cycle_count::result rs = r.clone(seq_);
+  graph_u32 gf = g.clone(cuda_);
+  cycle_count::result rf = r.clone(cuda_);
+  ask_for(rf, engine::fused);
+  const batch_u batch = cc_batch<unweighted>(example.removed, example.added);
+  const batch_u back = cc_batch<unweighted>(example.added, example.removed);
+  const cycle_count::stats q = cycle_count::update(seq_, gs, batch.view(), rs);
+  (void)cycle_count::update(cuda_, gf, batch.view(), rf);
+  const hist after = cc_counts(rs);
+  EXPECT_NE(after, before);
+  EXPECT_EQ(cc_counts(rf), after);
+  cycle_count_lean_knobs small_chunks;
+  small_chunks.pair_chunk = 20000;
+  small_chunks.walk_chunk = 50000;
+  cycle_count_lean_knobs small_tables;
+  small_tables.table_slots = 100000;
+  cycle_count_lean_knobs small_everything = small_chunks;
+  small_everything.table_slots = 5000;
+  const std::vector<lean_way> ways = {{"automatic", {}},
+                                      {"small chunks", small_chunks},
+                                      {"small tables", small_tables},
+                                      {"small everything", small_everything},
+                                      {"walk", on_path(cycle_count_lean_path::walk)},
+                                      {"scan", on_path(cycle_count_lean_path::scan)}};
+  bool forward = true;
+  for (const lean_way& way : ways) {
+    SCOPED_TRACE(way.name);
+    knobs_of(r) = way.knobs;
+    const cycle_count::stats s =
+        cycle_count::update(cuda_, g, forward ? batch.view() : back.view(), r);
+    EXPECT_EQ(cc_counts(r), forward ? after : before);
+    EXPECT_EQ(s.cycles_added, forward ? q.cycles_added : q.cycles_removed);
+    EXPECT_EQ(s.cycles_removed, forward ? q.cycles_removed : q.cycles_added);
+    forward = !forward;
+    const cycle_count_lean_counters& did = counters_of(r);
+    EXPECT_EQ(did.path, expected_path(way, 5));
+    EXPECT_EQ(did.in_row_builds, 2);
+    EXPECT_EQ(did.planned_walks, 0U);
+    EXPECT_EQ(did.table_parts, 0);  // no change has 2,500 half paths on both sides
+    if (way.name == "automatic") {
+      EXPECT_EQ(did.pair_chunks, 2);  // one of each pass
+      EXPECT_EQ(did.tables, 2);
+      EXPECT_EQ(did.extra_syncs, 0);
+    } else if (way.name == "small chunks") {
+      EXPECT_GT(did.pair_chunks, 10);
+      EXPECT_EQ(did.tables, did.pair_chunks);
+      EXPECT_GT(did.walk_chunks, 3 * did.pair_chunks);
+    } else if (way.name == "small tables") {
+      EXPECT_EQ(did.pair_chunks, 2);
+      EXPECT_GT(did.tables, 10);
+      EXPECT_EQ(did.extra_syncs, 2);
+    } else if (way.name == "small everything") {
+      EXPECT_GT(did.pair_chunks, 10);
+      EXPECT_GT(did.tables, 2 * did.pair_chunks);
+    }
+  }
+}
+
 // ---- the split of the work ----------------------------------------------------------------------
 
 // In a complete graph every row has n - 1 entries, so the numbers of pairs are known: every loop of
@@ -651,12 +788,12 @@ TYPED_TEST(CycleCountLeanTyped, SmallChunksRunEveryLoopAndChangeNoCount) {
   };
   for (const split c :
        {split{1, 1}, split{1, 1000}, split{7, 5}, split{11, 300}, split{76, 256}, split{77, 257}}) {
-    std::vector<lean_way> ways = every_path();
+    std::vector<lean_way> ways = every_way();
     for (lean_way& way : ways) {
       way.knobs.pair_chunk = c.pair_chunk;
       way.knobs.walk_chunk = c.walk_chunk;
     }
-    for (const int k : {2, 3, 4}) {
+    for (const int k : {2, 3, 4, 5}) {
       SCOPED_TRACE(::testing::Message() << "pair_chunk " << c.pair_chunk << " walk_chunk "
                                         << c.walk_chunk << " k=" << k);
       engine_chain<TypeParam> chain(this->cuda_, n, edges,
@@ -668,12 +805,29 @@ TYPED_TEST(CycleCountLeanTyped, SmallChunksRunEveryLoopAndChangeNoCount) {
           // N+(t) and N-(s) have n - 1 entries each, so the joins have as many elements as the
           // walks.
           const cycle_count_lean_counters& did = chain.counters(i);
-          EXPECT_EQ(did.pair_chunks, k == 4 ? chunks(pairs, c.pair_chunk) : 0);
-          EXPECT_EQ(did.extra_syncs, k == 4 ? did.pair_chunks - 1 : 0);
+          // For length 5 a change has n - 1 pairs on each side, and a chunk holds whole changes.
+          const std::uint64_t together = std::max<std::uint64_t>(c.pair_chunk / (2 * (n - 1)), 1);
+          const std::int64_t of_changes = chunks(some.size(), together);
+          const bool automatic = ways[i].knobs.path == cycle_count_lean_path::automatic;
+          const std::int64_t of_pairs = k == 4 || (k == 5 && !automatic)
+                                            ? chunks(pairs, c.pair_chunk)
+                                            : 0;  // the chunks that count length 4 alone
+          EXPECT_EQ(did.pair_chunks, of_pairs + (k == 5 ? of_changes : 0));
+          EXPECT_EQ(did.tables, k == 5 ? of_changes : 0);
+          std::int64_t extra = std::max<std::int64_t>(of_pairs - 1, 0);
+          if (k == 5) {  // the chunks, and the array that says where each change begins
+            extra += of_changes - 1 + (of_changes > 1 ? 1 : 0);
+            extra += automatic ? 0 : 2;  // the pairs and the first chunk
+            extra += did.scans;          // which the bound of 5 does not plan with
+          }
+          EXPECT_EQ(did.extra_syncs, extra);
           if (k == 3) {
             EXPECT_EQ(did.walk_chunks, chunks(pairs, c.walk_chunk));
           } else if (k == 4) {
             EXPECT_GE(did.walk_chunks, chunks(60 * (n - 2), c.walk_chunk));
+          } else if (k == 5) {
+            // The half paths of both sides have more elements than length 4 has walks.
+            EXPECT_GE(did.walk_chunks, chunks(2 * 60 * (n - 2), c.walk_chunk));
           } else {
             EXPECT_EQ(did.walk_chunks, 0);
           }
@@ -711,7 +865,7 @@ TYPED_TEST(CycleCountLeanTyped, AScanIsRepeatedDividedAndCutIntoPieces) {
                                       {"entries", single_entries},    {"exact", exact}};
   for (const auto& props :
        {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
-    for (const int k : {3, 4}) {
+    for (const int k : {3, 4, 5}) {
       SCOPED_TRACE(::testing::Message() << "k=" << k << " as_sets=" << props.semantics.as_sets);
       engine_chain<TypeParam> chain(this->cuda_, n, edges, props, k, ways, true);
       for (int pass = 0; pass < 2; ++pass) {  // delete the edges, then insert them again
@@ -722,8 +876,11 @@ TYPED_TEST(CycleCountLeanTyped, AScanIsRepeatedDividedAndCutIntoPieces) {
           const cycle_count_lean_counters& did = chain.counters(i);
           EXPECT_EQ(did.hits, hits);  // whatever was repeated is not counted twice
           const std::int64_t joins = std::max<std::int64_t>(did.groups, 1);
+          // At a bound of 5 the last chunk of pairs is that of length 5. Its synchronization and
+          // the one before it come on top, and so does the first scan.
+          const std::int64_t of_pairs = did.pair_chunks - (k == 5 ? 1 : 0);
           EXPECT_EQ(did.extra_syncs,
-                    (did.scans - 1) + (joins - 1) + (k == 4 ? did.pair_chunks - 1 : 0));
+                    (did.scans - 1) + (joins - 1) + (k > 3 ? of_pairs - 1 : 0) + (k == 5 ? 3 : 0));
         }
         // The first scan of a new handle finds 10 places; the buffer that has grown stays.
         EXPECT_EQ(chain.counters(0).path, cycle_count_lean_path::scan);
@@ -752,6 +909,66 @@ TYPED_TEST(CycleCountLeanTyped, AScanIsRepeatedDividedAndCutIntoPieces) {
   }
 }
 
+// The tables of length 5 with known sizes. In the complete graph on 12 vertices each side of a
+// change has far more than 6 half paths, so its table has a slot for every vertex: 12 for each of the
+// 7 changes.
+TYPED_TEST(CycleCountLeanTyped, TheTablesAreSharedInTurnsAndCountedInParts) {
+  using weight_t = typename TypeParam::weight_type;
+  constexpr std::int32_t n = 12;
+  const std::vector<cc_edge> edges = complete_graph(n);
+  const std::vector<cc_edge> some = {{0, 1}, {1, 2}, {2, 0}, {3, 0}, {5, 7}, {7, 5}, {11, 0}};
+  struct split {
+    std::uint64_t slots;     ///< the array
+    std::int64_t tables;     ///< how often it is filled in a pass
+    std::int64_t parts;      ///< how many of these times for a part
+    std::int64_t more_sync;  ///< whether the host has to know where each change begins
+  };
+  const std::vector<split> splits = {{84, 1, 0, 0},   {83, 2, 0, 1},  {36, 3, 0, 1}, {12, 7, 0, 1},
+                                     {11, 14, 14, 1}, {5, 21, 21, 1}, {1, 84, 84, 1}};
+  std::vector<lean_way> ways;
+  for (const split& s : splits) {
+    lean_way way{"array of " + std::to_string(s.slots), {}};
+    way.knobs.table_slots = s.slots;
+    ways.push_back(way);
+  }
+  for (const auto& props :
+       {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
+    SCOPED_TRACE(::testing::Message() << "as_sets=" << props.semantics.as_sets);
+    engine_chain<TypeParam> chain(this->cuda_, n, edges, props, 5, ways);
+    for (int pass = 0; pass < 2; ++pass) {  // delete the edges, then insert them again
+      SCOPED_TRACE(::testing::Message() << "pass " << pass);
+      chain.step(pass == 0 ? cc_batch<weight_t>(some, {}) : cc_batch<weight_t>({}, some));
+      for (std::size_t i = 0; i < ways.size(); ++i) {
+        SCOPED_TRACE(ways[i].name);
+        const cycle_count_lean_counters& did = chain.counters(i);
+        EXPECT_EQ(did.pair_chunks, 1);
+        EXPECT_EQ(did.tables, splits[i].tables);
+        EXPECT_EQ(did.table_parts, splits[i].parts);
+        EXPECT_EQ(did.extra_syncs, splits[i].more_sync);
+      }
+    }
+  }
+}
+
+// Paths with one middle vertex twice, s -> t -> a -> x -> a -> s, are no cycles: a graph that has
+// many of them and not one cycle of length 5.
+TEST_F(CycleCountLean, HalfPathsThroughTheSameVertexAreNoCycle) {
+  // 0 -> 1 -> 2 -> 0, and 2 <-> v for ten others.
+  std::vector<cc_edge> edges = {{1, 2}, {2, 0}};
+  for (std::int32_t v = 3; v < 13; ++v) {
+    edges.emplace_back(2, v);
+    edges.emplace_back(v, 2);
+  }
+  engine_chain<graph_u> chain(cuda_, 13, edges, dyng::graph_properties::cycle_enum_compatible(), 5,
+                              every_way());
+  chain.step(cc_batch<unweighted>({}, {{0, 1}}));
+  chain.step(cc_batch<unweighted>({{0, 1}}, {}));
+  // Then 3 -> 0 gives the cycle 0 -> 1 -> 2 -> 3 -> 0, and 3 -> 4 -> 0 one of length 5.
+  chain.step(cc_batch<unweighted>({}, {{0, 1}, {3, 0}}));
+  chain.step(cc_batch<unweighted>({}, {{3, 4}, {4, 0}}));
+  chain.step(cc_batch<unweighted>({{2, 0}}, {}));
+}
+
 // Only the pairs are cut into chunks, each with fewer walks than a launch takes.
 TEST_F(CycleCountLean, ChunksOfPairsAlone) {
   constexpr std::int32_t n = 12;
@@ -778,9 +995,11 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsWithSmallChunks) {
   std::int64_t repeated = 0;
   std::int64_t divided = 0;
   std::int64_t pieces = 0;
+  std::int64_t turns = 0;
+  std::int64_t parts = 0;
   for (const auto& [name, props] : every_semantics()) {
     SCOPED_TRACE(name);
-    for (const std::uint64_t seed : test_seeds(60601, 4)) {
+    for (const std::uint64_t seed : test_seeds(60601, 6)) {
       SCOPED_TRACE(seed_trace(seed));
       std::mt19937_64 rng(seed);
       dyng::test::cc_spec spec = dyng::test::cc_random_spec(rng, 6, 12);
@@ -792,17 +1011,32 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsWithSmallChunks) {
           edges.emplace_back(edges[i].second, edges[i].first);
         }
       }
+      const int k = 3 + static_cast<int>(seed % 3);
       std::vector<lean_way> ways = every_path();
       ways.push_back({"groups", on_path(cycle_count_lean_path::scan)});
+      ways.push_back({"automatic", {}});
+      ways.push_back({"turns", {}});
+      ways.push_back({"parts", {}});
       for (lean_way& way : ways) {
         way.knobs.pair_chunk = 1 + static_cast<std::uint32_t>(rng() % 5);
-        way.knobs.walk_chunk = 1 + rng() % 9;
+        // Length 5 has many more elements, and a launch for each few of them takes long.
+        way.knobs.walk_chunk = (1 + rng() % 9) * (k == 5 ? 25 : 1);
         way.knobs.first_hits = 1 + rng() % 4;
         way.knobs.hub_entries = 1 + static_cast<std::uint32_t>(rng() % 3);
+        way.knobs.table_slots = 1 + rng() % 16;
       }
       ways[2].knobs.max_hits = 4 + rng() % 12;
       ways[3].knobs.max_hits = 4 + rng() % 12;
-      const int k = 3 + static_cast<int>(seed % 2);
+      // The last two are about the tables of length 5: all changes in one chunk. A table has at most
+      // one slot per vertex, and the batches add one vertex, so in an array of that size no table is
+      // counted in parts and the changes take turns, while one of at most 4 slots is too small for a
+      // change with 3 half paths on both sides.
+      for (std::size_t i = 5; i < ways.size(); ++i) {
+        ways[i].knobs.pair_chunk = 1000;
+        ways[i].knobs.walk_chunk = 1000;
+      }
+      ways[5].knobs.table_slots = static_cast<std::uint64_t>(spec.vertex_count) + 1;
+      ways[6].knobs.table_slots = 1 + rng() % 4;
       engine_chain<TypeParam> chain(this->cuda_, spec.vertex_count, edges, props, k, ways, true);
       for (const batch_kind kind : every_kind) {
         SCOPED_TRACE(::testing::Message() << "k=" << k << " batch kind " << static_cast<int>(kind));
@@ -811,6 +1045,9 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsWithSmallChunks) {
           splits += chain.counters(i).walk_chunks > 2 ? 1 : 0;
           pieces += chain.counters(i).hub_pieces > 0 ? 1 : 0;
         }
+        EXPECT_EQ(chain.counters(5).table_parts, 0);
+        turns += chain.counters(5).tables > 2 ? 1 : 0;  // more than one in a pass
+        parts += chain.counters(6).table_parts > 0 ? 1 : 0;
         repeated += chain.counters(1).scans > 1 ? 1 : 0;
         divided += chain.counters(2).groups > 2 ? 1 : 0;
         divided += chain.counters(3).groups > 2 ? 1 : 0;
@@ -821,12 +1058,15 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsWithSmallChunks) {
   EXPECT_GT(repeated, 0) << "no scan was repeated";
   EXPECT_GT(divided, 0) << "no pass needed more than one group";
   EXPECT_GT(pieces, 0) << "no row was scanned in pieces";
+  EXPECT_GT(turns, 0) << "no changes took turns with the tables";
+  EXPECT_GT(parts, 0) << "no table was counted in parts";
 }
 
 // ---- the choice between walks and a scan --------------------------------------------------------
 
 // The planned work, on G_t for both lists: d+(t) per change, and at a bound of 4 the second hops.
-// A target that the batch creates, and a self-loop, bring none.
+// A target that the batch creates, and a self-loop, bring none. At a bound of 5 nothing is planned:
+// the engine takes the last edges from the in-rows that length 5 needs, also if the knob names them.
 TEST_F(CycleCountLean, ThePlanCountsTheHopsOfTheOldGraph) {
   constexpr std::int32_t n = 12;
   constexpr std::uint64_t row = n - 1;
@@ -835,9 +1075,12 @@ TEST_F(CycleCountLean, ThePlanCountsTheHopsOfTheOldGraph) {
   const batch_u b =
       cc_batch<unweighted>({{0, 1}, {4, 2}, {2, 3}}, {{0, n}, {n, 5}, {n, 6}, {7, 7}, {n + 1, n}});
   constexpr std::uint64_t anchors = 5;  // the deletions, n -> 5 and n -> 6
-  for (const auto path : {cycle_count_lean_path::automatic, cycle_count_lean_path::walk,
-                          cycle_count_lean_path::scan, cycle_count_lean_path::scan_per_pass}) {
-    for (const int k : {2, 3, 4}) {
+  for (const auto path :
+       {cycle_count_lean_path::automatic, cycle_count_lean_path::walk, cycle_count_lean_path::scan,
+        cycle_count_lean_path::scan_per_pass, cycle_count_lean_path::in_rows}) {
+    const bool automatic =
+        path == cycle_count_lean_path::automatic || path == cycle_count_lean_path::in_rows;
+    for (const int k : {2, 3, 4, 5}) {
       SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path) << " k=" << k);
       graph_u g = cc_graph<graph_u>(cuda_, n, complete_graph(n), props);
       cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, k));
@@ -845,12 +1088,12 @@ TEST_F(CycleCountLean, ThePlanCountsTheHopsOfTheOldGraph) {
       knobs_of(r).path = path;
       (void)cycle_count::update(cuda_, g, b.view(), r);
       std::uint64_t planned = 0;
-      if (path == cycle_count_lean_path::automatic && k > 2) {
+      if (automatic && (k == 3 || k == 4)) {
         planned = anchors * (k == 3 ? row : row + row * row);
       }
       EXPECT_EQ(counters_of(r).planned_walks, planned);
-      const bool walks = path == cycle_count_lean_path::automatic || k == 2;
-      EXPECT_EQ(counters_of(r).path, walks ? cycle_count_lean_path::walk : path);
+      const lean_way way{"", on_path(automatic ? cycle_count_lean_path::automatic : path)};
+      EXPECT_EQ(counters_of(r).path, expected_path(way, k));
       EXPECT_EQ(cc_counts(r), dyng::test::cc_brute(seq_, g.clone(seq_), k));
     }
   }
@@ -984,27 +1227,33 @@ TEST_F(CycleCountLean, SeveralResultsOfOneBatch) {
   const std::vector<cc_edge> edges = complete_graph(9);
   for (const auto& props :
        {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
-    for (const lean_way& way : every_path()) {
+    for (const lean_way& way : every_way()) {
       SCOPED_TRACE(way.name + (props.semantics.as_sets ? ", set" : ", upsert"));
       graph_u g = cc_graph<graph_u>(cuda_, 9, edges, props);
       cycle_count::result lean3 = cycle_count::compute(cuda_, g, with(engine::lean, 3));
       cycle_count::result fused = cycle_count::compute(cuda_, g, with(engine::fused, 6));
       cycle_count::result lean4 = cycle_count::compute(cuda_, g, with(engine::lean, 4));
-      // Two lean results at a time: each has its own workspace between the passes.
+      cycle_count::result lean5 = cycle_count::compute(cuda_, g, with(engine::lean, 5));
+      // Three lean results at a time: each has its own workspace between the passes.
       knobs_of(lean3) = way.knobs;
       knobs_of(lean4) = way.knobs;
+      knobs_of(lean5) = way.knobs;
       const batch_u b = cc_batch<unweighted>({{0, 1}, {2, 3}, {4, 5}, {5, 4}}, {{8, 9}, {9, 0}});
-      const auto [s3, sf, s4] = dyng::update(cuda_, g, b.view(), lean3, fused, lean4);
+      const auto [s3, sf, s4, s5] = dyng::update(cuda_, g, b.view(), lean3, fused, lean4, lean5);
       EXPECT_EQ(s3.engine_used, engine::lean);
       EXPECT_EQ(sf.engine_used, engine::fused);
       EXPECT_EQ(s4.engine_used, engine::lean);
+      EXPECT_EQ(s5.engine_used, engine::lean);
       const graph_u after = g.clone(seq_);
       EXPECT_EQ(cc_counts(lean3), dyng::test::cc_brute(seq_, after, 3));
       EXPECT_EQ(cc_counts(fused), dyng::test::cc_brute(seq_, after, 6));
       EXPECT_EQ(cc_counts(lean4), dyng::test::cc_brute(seq_, after, 4));
+      EXPECT_EQ(cc_counts(lean5), dyng::test::cc_brute(seq_, after, 5));
       EXPECT_GT(s4.cycles_removed, s3.cycles_removed);  // the cycles of length 4 on top
-      EXPECT_EQ(counters_of(lean3).path, way.knobs.path);
-      EXPECT_EQ(counters_of(lean4).path, way.knobs.path);
+      EXPECT_GT(s5.cycles_removed, s4.cycles_removed);  // and those of length 5
+      EXPECT_EQ(counters_of(lean3).path, expected_path(way, 3));
+      EXPECT_EQ(counters_of(lean4).path, expected_path(way, 4));
+      EXPECT_EQ(counters_of(lean5).path, expected_path(way, 5));
     }
   }
 }
@@ -1022,12 +1271,12 @@ TEST_F(CycleCountLean, TwoStreamsInTurn) {
     spec.vertex_count = 200;
     spec.edge_probability = 0.05;
     const std::vector<cc_edge> edges = dyng::test::cc_random_edges(spec, rng);
-    for (const lean_way& way : every_path()) {
+    for (const lean_way& way : every_way()) {
       SCOPED_TRACE(way.name);
       graph_u g = cc_graph<graph_u>(streams[0], spec.vertex_count, edges);
       graph_u gs = cc_graph<graph_u>(seq_, spec.vertex_count, edges);
-      cycle_count::result r = cycle_count::compute(streams[0], g, with(engine::lean, 4));
-      cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, 4));
+      cycle_count::result r = cycle_count::compute(streams[0], g, with(engine::lean, 5));
+      cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, 5));
       knobs_of(r) = way.knobs;
       for (int step = 0; step < 6; ++step) {
         const batch_u batch = random_batch(seq_, gs, every_kind[step], rng);
@@ -1047,72 +1296,83 @@ TEST_F(CycleCountLean, TwoStreamsInTurn) {
 
 // The engine is a choice per update; it leaves nothing in the result that another one would miss.
 TEST_F(CycleCountLean, TheEngineCanChangeBetweenTwoBatches) {
-  std::mt19937_64 rng(3);
-  dyng::test::cc_spec spec;
-  spec.vertex_count = 40;
-  spec.edge_probability = 0.2;
-  const std::vector<cc_edge> edges = dyng::test::cc_random_edges(spec, rng);
-  graph_u32 g = cc_graph<graph_u32>(cuda_, spec.vertex_count, edges);
-  graph_u32 gs = cc_graph<graph_u32>(seq_, spec.vertex_count, edges);
-  cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::automatic, 4));
-  cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, 4));
-  std::size_t next_path = 0;
-  for (const engine e : {engine::lean, engine::fused, engine::lean, engine::automatic,
-                         engine::automatic, engine::lean}) {
-    ask_for(r, e);
-    if (e == engine::lean) {
-      knobs_of(r).path = every_path()[next_path++].knobs.path;
+  for (const int k : {4, 5}) {
+    SCOPED_TRACE(::testing::Message() << "k=" << k);
+    std::mt19937_64 rng(3);
+    dyng::test::cc_spec spec;
+    spec.vertex_count = 40;
+    spec.edge_probability = 0.2;
+    const std::vector<cc_edge> edges = dyng::test::cc_random_edges(spec, rng);
+    graph_u32 g = cc_graph<graph_u32>(cuda_, spec.vertex_count, edges);
+    graph_u32 gs = cc_graph<graph_u32>(seq_, spec.vertex_count, edges);
+    cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::automatic, k));
+    cycle_count::result rs = cycle_count::compute(seq_, gs, with(engine::automatic, k));
+    std::size_t next_way = 0;
+    for (const engine e : {engine::lean, engine::fused, engine::lean, engine::automatic,
+                           engine::automatic, engine::lean, engine::fused, engine::lean}) {
+      ask_for(r, e);
+      if (e == engine::lean) {
+        knobs_of(r).path = every_way()[next_way++].knobs.path;
+      }
+      const batch_u b = random_batch(seq_, gs, batch_kind::mixed, rng);
+      const cycle_count::stats s = cycle_count::update(cuda_, g, b.view(), r);
+      (void)cycle_count::update(seq_, gs, b.view(), rs);
+      EXPECT_EQ(s.engine_used, e == engine::lean ? engine::lean : engine::fused);
+      EXPECT_EQ(cc_counts(r), cc_counts(rs));
     }
-    const batch_u b = random_batch(seq_, gs, batch_kind::mixed, rng);
-    const cycle_count::stats s = cycle_count::update(cuda_, g, b.view(), r);
-    (void)cycle_count::update(seq_, gs, b.view(), rs);
-    EXPECT_EQ(s.engine_used, e == engine::lean ? engine::lean : engine::fused);
-    EXPECT_EQ(cc_counts(r), cc_counts(rs));
+    EXPECT_EQ(next_way, every_way().size());
+    // compute() with the option runs the same static counters.
+    EXPECT_EQ(cc_counts(cycle_count::compute(cuda_, g, with(engine::lean, k))), cc_counts(rs));
+    // A clone keeps the knobs.
+    knobs_of(r).walk_chunk = 123;
+    knobs_of(r).table_slots = 456;
+    knobs_of(r).path = cycle_count_lean_path::scan_per_pass;
+    cycle_count::result copy = r.clone(cuda_);
+    EXPECT_EQ(knobs_of(copy).walk_chunk, 123U);
+    EXPECT_EQ(knobs_of(copy).table_slots, 456U);
+    EXPECT_EQ(knobs_of(copy).path, cycle_count_lean_path::scan_per_pass);
   }
-  EXPECT_EQ(next_path, every_path().size());
-  // compute() with the option runs the same static counters.
-  EXPECT_EQ(cc_counts(cycle_count::compute(cuda_, g, with(engine::lean, 4))), cc_counts(rs));
-  // A clone keeps the knobs.
-  knobs_of(r).walk_chunk = 123;
-  cycle_count::result copy = r.clone(cuda_);
-  EXPECT_EQ(knobs_of(copy).walk_chunk, 123U);
-  EXPECT_EQ(knobs_of(copy).path, cycle_count_lean_path::scan_per_pass);
 }
 
 TEST_F(CycleCountLean, TheStagesNameThePartsOfTheEngine) {
   const std::vector<cc_edge> edges = complete_graph(8);
   const batch_u b = cc_batch<unweighted>({{0, 1}, {1, 2}}, {{7, 8}, {8, 0}});
-  for (const auto path : {cycle_count_lean_path::automatic, cycle_count_lean_path::walk,
-                          cycle_count_lean_path::scan, cycle_count_lean_path::scan_per_pass}) {
-    SCOPED_TRACE(::testing::Message() << "path " << static_cast<int>(path));
-    dyng::profiler prof;
-    resources res = resources::cuda();
-    graph_u g = cc_graph<graph_u>(res, 8, edges);
-    cycle_count::result r = cycle_count::compute(res, g, with(engine::lean, 4));
-    knobs_of(r).path = path;
-    res.attach_profiler(&prof);
-    (void)cycle_count::update(res, g, b.view(), r);
-    res.attach_profiler(nullptr);
-    const auto calls = [&](const std::string& name) {
-      for (const dyng::stage_record& s : prof.stages()) {
-        if (s.name == name) {
-          return s.calls;
+  for (const int k : {4, 5}) {
+    for (const lean_way& way : every_way()) {
+      SCOPED_TRACE(::testing::Message() << way.name << " k=" << k);
+      const auto path = way.knobs.path;
+      const bool automatic = path == cycle_count_lean_path::automatic;
+      dyng::profiler prof;
+      resources res = resources::cuda();
+      graph_u g = cc_graph<graph_u>(res, 8, edges);
+      cycle_count::result r = cycle_count::compute(res, g, with(engine::lean, k));
+      knobs_of(r).path = path;
+      res.attach_profiler(&prof);
+      (void)cycle_count::update(res, g, b.view(), r);
+      res.attach_profiler(nullptr);
+      const auto calls = [&](const std::string& name) {
+        for (const dyng::stage_record& s : prof.stages()) {
+          if (s.name == name) {
+            return s.calls;
+          }
         }
-      }
-      return decltype(dyng::stage_record::calls){0};
-    };
-    EXPECT_EQ(calls("cycle_count.count_minus"), 1);
-    EXPECT_EQ(calls("cycle_count.enact_lean"), 1);
-    EXPECT_EQ(calls("cycle_count.enact_fused"), 0);
-    EXPECT_EQ(calls("cycle_count.lean_plan"), path == cycle_count_lean_path::automatic ? 1 : 0);
-    const int scans = path == cycle_count_lean_path::scan            ? 1
-                      : path == cycle_count_lean_path::scan_per_pass ? 2
-                                                                     : 0;
-    EXPECT_EQ(calls("cycle_count.lean_scan"), scans);
-    EXPECT_EQ(calls("cycle_count.lean_gather"), scans);
-    EXPECT_EQ(calls("cycle_count.lean_marks"), 1);  // the commit left the marks of the insertions
-    EXPECT_EQ(calls("cycle_count.lean_count"), 2);
-    EXPECT_EQ(calls("cycle_count.finalize"), 1);
+        return decltype(dyng::stage_record::calls){0};
+      };
+      EXPECT_EQ(calls("cycle_count.count_minus"), 1);
+      EXPECT_EQ(calls("cycle_count.enact_lean"), 1);
+      EXPECT_EQ(calls("cycle_count.enact_fused"), 0);
+      EXPECT_EQ(calls("cycle_count.lean_plan"), automatic && k == 4 ? 1 : 0);
+      const int scans = path == cycle_count_lean_path::scan            ? 1
+                        : path == cycle_count_lean_path::scan_per_pass ? 2
+                                                                       : 0;
+      EXPECT_EQ(calls("cycle_count.lean_scan"), scans);
+      EXPECT_EQ(calls("cycle_count.lean_gather"), scans);
+      EXPECT_EQ(calls("cycle_count.lean_marks"), 1);  // the commit left the marks of the insertions
+      EXPECT_EQ(calls("cycle_count.lean_in_rows"), k == 5 ? 2 : 0);
+      // A forced path counts the lengths up to 4 before length 5 is counted.
+      EXPECT_EQ(calls("cycle_count.lean_count"), k == 5 && !automatic ? 4 : 2);
+      EXPECT_EQ(calls("cycle_count.finalize"), 1);
+    }
   }
 }
 
@@ -1204,27 +1464,33 @@ TEST_F(CycleCountLean, UpdateRefusesALongerBoundBeforeAnythingChanges) {
 }
 
 TEST_F(CycleCountLean, EmptyGraphsAndGraphsThatGrowUpToTheLimit) {
-  for (const lean_way& way : every_path()) {
+  constexpr int limit = dyng::detail::cycle_count_lean_max_length;
+  for (const lean_way& way : every_way()) {
     SCOPED_TRACE(way.name);
     graph_u g = cc_graph<graph_u>(cuda_, 0, {});
-    cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, 4));
+    cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, limit));
     knobs_of(r) = way.knobs;
     EXPECT_EQ(r.total(), 0U);
-    const std::vector<std::vector<cc_edge>> growth = {
-        {}, {{0, 1}, {1, 0}}, {{1, 2}, {2, 0}}, {{2, 3}, {3, 0}, {3, 2}}, {{5, 0}, {3, 5}}};
+    const std::vector<std::vector<cc_edge>> growth = {{},
+                                                      {{0, 1}, {1, 0}},
+                                                      {{1, 2}, {2, 0}},
+                                                      {{2, 3}, {3, 0}, {3, 2}},
+                                                      {{5, 0}, {3, 5}},
+                                                      {{5, 6}, {6, 0}}};
     for (const std::vector<cc_edge>& insertions : growth) {
       const batch_u b = cc_batch<unweighted>({}, insertions);
       (void)cycle_count::update(cuda_, g, b.view(), r);
-      EXPECT_EQ(cc_counts(r), dyng::test::cc_brute(seq_, g.clone(seq_), 4));
-      EXPECT_EQ(r.bound(), std::max(2, std::min(4, g.num_vertices())));
+      EXPECT_EQ(cc_counts(r), dyng::test::cc_brute(seq_, g.clone(seq_), limit));
+      EXPECT_EQ(r.bound(), std::max(2, std::min(limit, g.num_vertices())));
     }
-    EXPECT_EQ(cc_counts(r), (hist{0, 0, 2, 1, 1}));  // the cycle of 5 is not counted
+    EXPECT_EQ(cc_counts(r), (hist{0, 0, 2, 1, 1, 1}));  // the cycle of 6 is not counted
     // A graph that has no edge yet, but every cycle in the batch.
-    graph_u none = cc_graph<graph_u>(cuda_, 4, {});
-    cycle_count::result all = cycle_count::compute(cuda_, none, with(engine::lean, 4));
+    graph_u none = cc_graph<graph_u>(cuda_, limit, {});
+    cycle_count::result all = cycle_count::compute(cuda_, none, with(engine::lean, limit));
     knobs_of(all) = way.knobs;
-    (void)cycle_count::update(cuda_, none, cc_batch<unweighted>({}, complete_graph(4)).view(), all);
-    EXPECT_EQ(cc_counts(all), complete_counts(4, 4));
+    (void)cycle_count::update(cuda_, none, cc_batch<unweighted>({}, complete_graph(limit)).view(),
+                              all);
+    EXPECT_EQ(cc_counts(all), complete_counts(limit, limit));
   }
 }
 
@@ -1260,8 +1526,12 @@ class counting_resource {
 // Invariant I9, as SteadyStateUpdatesAllocateOnlyTheNextGraph of the fused engine: batches of one
 // size allocate the next graph and nothing else once the workspaces have their sizes.
 TEST_F(CycleCountLean, SteadyStateUpdatesAllocateOnlyTheNextGraph) {
-  for (const lean_way& way : every_path()) {
-    for (const int k : {3, 4}) {
+  std::vector<lean_way> ways = every_way();
+  ways.push_back({"divided", {}});
+  ways.back().knobs.pair_chunk = 500;  // a pass has 100 changes with about 8 pairs on each side
+  ways.back().knobs.table_slots = 1000;
+  for (const lean_way& way : ways) {
+    for (const int k : {3, 4, 5}) {
       SCOPED_TRACE(::testing::Message() << way.name << " k=" << k);
       resources res = resources::cuda();
       counting_resource counter(res.memory());
@@ -1291,14 +1561,19 @@ TEST_F(CycleCountLean, SteadyStateUpdatesAllocateOnlyTheNextGraph) {
         const int during = counter.allocations.load() - before;
         (void)cycle_count::update(seq_, gs, b.view(), rs);
         EXPECT_EQ(cc_counts(r), cc_counts(rs));
-        EXPECT_EQ(counters_of(r).path, way.knobs.path);
+        EXPECT_EQ(counters_of(r).path, expected_path(way, k));
         if (round == 0 && way.knobs.path == cycle_count_lean_path::scan) {
           EXPECT_EQ(counters_of(r).scans, 2);
         }
+        if (k == 5 && way.name == "divided") {
+          EXPECT_GT(counters_of(r).pair_chunks, 2);
+          EXPECT_GT(counters_of(r).tables, counters_of(r).pair_chunks);
+        }
         if (round >= 2) {
-          if (way.knobs.path != cycle_count_lean_path::walk) {
-            EXPECT_EQ(counters_of(r).scans, way.knobs.path == cycle_count_lean_path::scan ? 1 : 2);
-          }
+          const int scans = way.knobs.path == cycle_count_lean_path::scan            ? 1
+                            : way.knobs.path == cycle_count_lean_path::scan_per_pass ? 2
+                                                                                     : 0;
+          EXPECT_EQ(counters_of(r).scans, scans);
           EXPECT_EQ(during, 3);  // out_row_ptr, out_col_ind, insertion_ids
           EXPECT_EQ(pool.statistics().created, created);
         }
@@ -1313,8 +1588,9 @@ TEST_F(CycleCountLean, SteadyStateUpdatesAllocateOnlyTheNextGraph) {
 // An update with work in both passes makes exactly the synchronizations that the budget of its
 // bound allows, less one for a path that was not planned and less one for walks, which have no hits
 // to count: with set semantics (the framework puts the change lists on the device) and without (the
-// engine's workspace does). Every further scan, group and chunk of pairs is counted on top. With
-// strict budgets an excess would throw.
+// engine's workspace does). Every further scan, group and chunk of pairs is counted on top, and at a
+// bound of 5 what a forced path does beside length 5. That bound plans nothing and has nothing less.
+// With strict budgets an excess would throw.
 TEST_F(CycleCountLean, TheBudgetIsExact) {
   if (!dyng::detail::budgets_enabled()) {
     GTEST_SKIP() << "built without DYNG_DEBUG_BUDGETS";
@@ -1323,6 +1599,7 @@ TEST_F(CycleCountLean, TheBudgetIsExact) {
   EXPECT_EQ(dyng::detail::cycle_count_lean_host_syncs(2), 2);
   EXPECT_EQ(dyng::detail::cycle_count_lean_host_syncs(3), 6);
   EXPECT_EQ(dyng::detail::cycle_count_lean_host_syncs(4), 8);
+  EXPECT_EQ(dyng::detail::cycle_count_lean_host_syncs(5), 6);
   // Two disjoint sets of edges take turns in the graph, so both passes of every update have work.
   const std::vector<cc_edge> first = {{0, 1}, {1, 2}, {2, 0}, {5, 4}, {9, 3}};
   const std::vector<cc_edge> second = {{1, 0}, {2, 1}, {3, 0}, {6, 4}, {8, 3}};
@@ -1332,8 +1609,7 @@ TEST_F(CycleCountLean, TheBudgetIsExact) {
                                return std::find(second.begin(), second.end(), e) != second.end();
                              }),
               edges.end());
-  std::vector<lean_way> ways = every_path();
-  ways.push_back({"automatic", {}});
+  std::vector<lean_way> ways = every_way();
   for (std::size_t i = 0; i < 4; ++i) {  // all of them again with tiny sizes
     lean_way tiny = ways[i];
     tiny.name += ", tiny";
@@ -1341,6 +1617,7 @@ TEST_F(CycleCountLean, TheBudgetIsExact) {
     tiny.knobs.walk_chunk = 7;
     tiny.knobs.first_hits = 3;
     tiny.knobs.hub_entries = 2;
+    tiny.knobs.table_slots = 9;
     ways.push_back(tiny);
   }
   ways.push_back({"groups", on_path(cycle_count_lean_path::scan)});
@@ -1350,9 +1627,10 @@ TEST_F(CycleCountLean, TheBudgetIsExact) {
   for (const auto& props :
        {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
     for (const lean_way& way : ways) {
-      for (const int k : {2, 3, 4}) {
+      for (const int k : {2, 3, 4, 5}) {
         SCOPED_TRACE(::testing::Message()
                      << way.name << " k=" << k << " as_sets=" << props.semantics.as_sets);
+        const bool tiny = way.knobs.pair_chunk == 10;
         graph_u g = cc_graph<graph_u>(cuda_, 14, edges, props);
         cycle_count::result r = cycle_count::compute(cuda_, g, with(engine::lean, k));
         knobs_of(r) = way.knobs;
@@ -1364,16 +1642,33 @@ TEST_F(CycleCountLean, TheBudgetIsExact) {
           const auto report = dyng::detail::framework::last_budget_report();
           ASSERT_TRUE(report.measured);
           const cycle_count_lean_counters& did = counters_of(r);
-          const std::int64_t extra = std::max<std::int64_t>(did.scans - 1, 0) +
-                                     std::max<std::int64_t>(did.groups - 2, 0) +
-                                     std::max<std::int64_t>(did.pair_chunks - 2, 0);
+          // Length 5 has one chunk of pairs per pass, or with tiny sizes one per change: a change
+          // has 26 pairs or a few less. Its table has 14 slots, one for each vertex.
+          const std::int64_t of_changes = k < 5 ? 0 : tiny ? 10 : 2;
+          const std::int64_t of_pairs = did.pair_chunks - of_changes;  // those of length 4 alone
+          std::int64_t extra = std::max<std::int64_t>(did.scans - (k == 5 ? 0 : 1), 0) +
+                               std::max<std::int64_t>(did.groups - 2, 0) +
+                               std::max<std::int64_t>(of_pairs - 2, 0);
+          if (k == 5) {
+            const bool in_rows = did.path == cycle_count_lean_path::in_rows;
+            EXPECT_EQ(in_rows, way.knobs.path == cycle_count_lean_path::automatic);
+            extra += in_rows ? 0 : 4;   // the pairs and the first chunk of both passes
+            extra += tiny ? 2 + 8 : 0;  // where the changes begin, and the other chunks
+            extra += tiny ? 10 : 0;     // where the tables of each chunk begin
+            EXPECT_EQ(did.tables, tiny ? 20 : 2);
+            EXPECT_EQ(did.table_parts, tiny ? 20 : 0);
+          }
           EXPECT_EQ(did.extra_syncs, extra);
-          EXPECT_EQ(did.pair_chunks > 2, k == 4 && (way.knobs.pair_chunk == 10 || did.groups > 2));
+          if (k == 5 && way.name == "automatic") {
+            EXPECT_EQ(extra, 0);  // the number of the bound is all it takes
+          }
+          EXPECT_EQ(of_pairs > 2, did.path != cycle_count_lean_path::in_rows && k > 3 &&
+                                      (tiny || did.groups > 2));
           EXPECT_EQ(did.groups > 2, k > 2 && way.knobs.max_hits == 30);
           EXPECT_EQ(report.limit.host_syncs, dyng::detail::cycle_count_lean_host_syncs(k) + extra);
           EXPECT_EQ(report.limit.allocations, 0);
           std::int64_t expected = report.limit.host_syncs;
-          if (k > 2) {
+          if (k == 3 || k == 4) {
             expected -= way.knobs.path != cycle_count_lean_path::automatic ? 1 : 0;
             expected -= did.path == cycle_count_lean_path::walk ? 1 : 0;
           }

@@ -173,7 +173,7 @@ def test_cuda_runs_the_lean_engine_of_cycle_count() -> None:
     held: dict[str, list[Any]] = {}
     for engine in ("fused", "lean"):
         container = _small_graph(dyng.Resources.cuda(0))
-        result = dyng.cycle_count.compute(container, max_length=4, cuda_engine=engine)
+        result = dyng.cycle_count.compute(container, max_length=5, cuda_engine=engine)
         assert result.options.cuda_engine == engine
         first = _held("cycle_count", result)
         stats = dyng.cycle_count.update(container, _small_batch(), result)
@@ -187,7 +187,7 @@ def test_cuda_runs_the_lean_engine_of_cycle_count() -> None:
 @needs_cuda
 def test_cuda_names_the_longest_length_of_the_lean_engine() -> None:
     container = _small_graph(dyng.Resources.cuda(0))
-    with pytest.raises(dyng.NotSupportedError, match="lean engine counts cycles of up to"):
+    with pytest.raises(dyng.NotSupportedError, match="lean engine counts cycles of up to 5 "):
         dyng.cycle_count.compute(container, max_length=6, cuda_engine="lean")
     result = dyng.cycle_count.compute(container, max_length=6, cuda_engine="automatic")
     before = _held("cycle_count", result)

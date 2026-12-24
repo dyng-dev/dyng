@@ -52,11 +52,12 @@
  * options::cuda_engine = engine::lean chooses the lean engine (lean_engine.hpp) for update() on
  * cuda. It takes the same change lists and the same marks as the fused engine, and its two passes
  * are count(-) and enact_lean (cycle_count.enact_lean), with the sub-stages cycle_count.lean_plan,
- * cycle_count.lean_marks, cycle_count.lean_scan, cycle_count.lean_gather and cycle_count.lean_count
- * inside. If it scans the graph for the in-neighbours of the changed sources, it does so once, in
- * count(-), for both passes. compute_lean runs the static counters, which store nothing in the
- * result. The engine counts lengths of up to cycle_count_lean_max_length; a longer bound is refused
- * before anything changes.
+ * cycle_count.lean_marks, cycle_count.lean_scan, cycle_count.lean_gather, cycle_count.lean_in_rows
+ * and cycle_count.lean_count inside. If it scans the graph for the in-neighbours of the changed
+ * sources, it does so once, in count(-), for both passes; at a bound of 5 each pass makes the
+ * in-rows of its graph as scratch instead. compute_lean runs the static counters, which store
+ * nothing in the result. The engine counts lengths of up to cycle_count_lean_max_length; a longer
+ * bound is refused before anything changes.
  */
 #pragma once
 
@@ -801,8 +802,8 @@ class cycle_count_problem final
    *        (the staging of the change lists without set semantics, the item counts of the delete
    *        phase on G_t and of the insert phase on G_{t+1}, and the copy of both histograms) and
    *        none on the host backends. The lean engine has cycle_count_lean_host_syncs(), and what
-   *        the update recorded on top: repeated scans, and further groups of sources and chunks of
-   *        pairs.
+   *        the update recorded on top: repeated scans, and further groups of sources, chunks of
+   *        pairs and tables.
    * @return The budget (checked by the update enactor in DYNG_DEBUG_BUDGETS builds).
    */
   [[nodiscard]] framework::budget algorithm_budget(framework::context& ctx) const noexcept;
@@ -817,9 +818,10 @@ class cycle_count_problem final
 
   /**
    * @brief cycle_count.enact_lean: the insertion pass of the lean engine on the resident G_{t+1}
-   *        (cycle_count.lean_marks if the graph brings no marks, cycle_count.lean_count; a scan of
-   *        G_{t+1} only on the path scan_per_pass) and the copy of both histograms, then the signed
-   *        delta (cycle_count.finalize).
+   *        (cycle_count.lean_marks if the graph brings no marks, cycle_count.lean_in_rows at a
+   *        bound of 5, cycle_count.lean_count; a scan of G_{t+1} for the changed sources only on
+   *        the path scan_per_pass) and the copy of both histograms, then the signed delta
+   *        (cycle_count.finalize).
    * @throws internal_error, capacity_error as finalize; cuda_error.
    */
   void enact_lean(framework::context& ctx, new_graph g, const applied& applied, stats_type& stats);

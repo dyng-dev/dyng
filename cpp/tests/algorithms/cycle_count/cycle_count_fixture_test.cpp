@@ -71,10 +71,11 @@ cycle_count::options lean(int k) {
   return opt;
 }
 
-/// The paths of the lean engine; on these graphs its own choice is to walk.
+/// The paths of the lean engine; on these graphs its own choice is to walk, and at a bound of 5 to
+/// take the last edges from the in-rows.
 constexpr dyng::detail::cycle_count_lean_path lean_paths[] = {
-    dyng::detail::cycle_count_lean_path::automatic, dyng::detail::cycle_count_lean_path::scan,
-    dyng::detail::cycle_count_lean_path::scan_per_pass};
+    dyng::detail::cycle_count_lean_path::automatic, dyng::detail::cycle_count_lean_path::walk,
+    dyng::detail::cycle_count_lean_path::scan, dyng::detail::cycle_count_lean_path::scan_per_pass};
 
 /// Lets the lean engine take a path.
 void take(cycle_count::result& r, dyng::detail::cycle_count_lean_path path) {
