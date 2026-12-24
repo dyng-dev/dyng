@@ -23,6 +23,11 @@
 # This script takes NO lock. On a shared machine call it under the shared lock, as ci/gpu_local.sh
 # does (its step `two-gpu`), so that it never overlaps a timing run:
 #   flock -s "$DYNG_SCRATCH/perf.lock" nice -n 10 ci/two_gpu.sh build/dev-cuda 1
+#
+# It can disturb other programs on the test GPU: parts.private_memory_faults makes an illegal memory
+# access there on purpose, which can set clock64() back to about 0 in the kernels of all processes on
+# that card (ADR 0131). The shared lock does not prevent that. A kernel of another program that waits
+# by `clock64() - start` may then wait for minutes; nothing else happens to it.
 set -euo pipefail
 
 usage() { sed -n '5,/^set -euo/{/^set -euo/!p}' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
@@ -102,8 +107,7 @@ echo "ci/two_gpu.sh: GPU ${indices[first]} (${uuids[first]}) and GPU ${indices[s
 log="$(mktemp "${TMPDIR:-/tmp}/dyng-two-gpu.XXXXXX")"
 trap 'rm -f "${log}"' EXIT
 status=0
-# A label is one regular expression, and a test needs both. The limit is for a test that hangs; the
-# broken exchanges have a longer one of their own.
+# A label is one regular expression, and a test needs both. The limit is for a test that hangs.
 CUDA_VISIBLE_DEVICES="${uuids[first]},${uuids[second]}" DYNG_TEST_REQUIRE_TWO_GPUS=1 \
   ctest --test-dir "${build_dir}" --no-tests=error --output-on-failure --timeout 300 -j 8 \
   -L '^gpu$' -L '^parts$' 2>&1 | tee "${log}" || status=$?

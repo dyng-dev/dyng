@@ -21,7 +21,8 @@
 #              the memory, streams and views of the parts, conformance checks C13 and C14, and the
 #              builds with a broken exchange that these must reject (parts.mutation.*). Skipped, with
 #              the reason in the log, on a machine with one card, without peer access between two,
-#              or while another program computes on the second one
+#              or while another program computes on the second one. One test makes an illegal access
+#              on GPU ${DYNG_TEST_GPU}, which can reset clock64() for all programs on that card
 #   parity     the sssp golden corpus on the cuda backend with both engines (parity/compare.py
 #              --configs cuda,cuda-operators through the preset's dyng-compat-mosp, which runs the
 #              whole MOSP update, combined graph included): byte parity with MOSP-CUDA e220ee2 on
