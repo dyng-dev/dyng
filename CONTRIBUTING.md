@@ -159,6 +159,8 @@ ci/gpu_local.sh        # dev-cuda build, `ctest -L gpu` and `-L cpu`, the sssp g
                        # and synccheck, clang-tidy naming on the CUDA branches; fails when the
                        # test GPU is not visible. DYNG_TEST_GPU picks the GPU (default 1),
                        # DYNG_GPU_SKIP="memcheck tidy" skips steps by name
+ci/two_gpu.sh build/dev-cuda 1   # its step two-gpu alone: the tests of code on several GPUs, with
+                       # two cards visible (exit 77: this machine cannot run them)
 ```
 
 Algorithms are tested against an **oracle** (a from-scratch recomputation, or a reference

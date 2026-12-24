@@ -167,9 +167,9 @@ undirected graphs too.
 
 ## Checks of code on several parts
 
-A part is what one GPU does in a run on several GPUs (`cpp/src/framework/parts.hpp`). Several parts
-can share one card, so C13 and C14 run up to eight parts on a machine with one GPU. No registered
-algorithm runs on parts yet. The checks run on a small one that exists only in the tests, a BFS over
+A part is what one GPU does in a run on several GPUs (`cpp/src/framework/parts.hpp`; {doc}`framework`,
+"Parts"; ADR 0131). Several parts can share one card, so C13 and C14 run up to eight parts on a
+machine with one GPU. No registered algorithm runs on parts yet. The checks run on a small one that exists only in the tests, a BFS over
 a split graph (`cpp/tests/framework/split_bfs.hpp`): `dyng_parts_conformance_cuda_tests`. Fakes on
 the host show without a GPU that each check fails for the error that it is there to find
 (`cpp/tests/conformance/parts_agree_test.cpp`, in `dyng_conformance_registry_tests`).
@@ -194,7 +194,8 @@ C13 also reads the counters: one set per part, and no part counts bytes that it 
 for a part that does not exist.
 
 With one card the tests compare the placements on that card and pass. With
-`DYNG_TEST_REQUIRE_TWO_GPUS=1` a missing second card is a failure.
+`DYNG_TEST_REQUIRE_TWO_GPUS=1` a missing second card is a failure. `ci/two_gpu.sh`, the step `two-gpu`
+of `ci/gpu_local.sh`, sets it and shows the tests both cards.
 
 **What each check finds.** No single one finds everything:
 

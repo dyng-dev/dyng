@@ -3,9 +3,9 @@
 These checks look for bugs that the unit tests, the conformance kit and the golden parity do not
 reach by construction (PLAN Sections 7.3, 8.1 and 8.4; ADR 0034). The sanitizer jobs run the CPU
 test suite on every pull request; they are not required checks yet (the lead maintainer decides,
-{doc}`repository_settings`, step 9). The other three are never required: each explores inputs at
-random or takes hours, so a failure is a new bug to fix, not a property of the pull request that
-met it.
+{doc}`repository_settings`, step 9). The corpus replay and the broken exchanges are tests like any
+other. The rest is never required for a pull request: each explores inputs at random or takes hours,
+so a failure is a new bug to fix, not a property of the pull request that met it.
 
 | Check | What | Where | When |
 |---|---|---|---|
@@ -13,7 +13,7 @@ met it.
 | Reader fuzzers | libFuzzer on every file reader, with ASan and UBSan | `cpp/fuzz`, `ci/fuzz.sh`, `.github/workflows/fuzz.yml` | pull requests that touch a reader (60 s per target), weekly (10 minutes per target), on demand |
 | Corpus replay | the seed corpus and every fixed finding, once | CTest `fuzz.replay.<target>` (label `fuzz`), `cpp/tests/io/fuzz_regression_test.cpp` | every test build, so every pull request |
 | Golden mutation checks | each recorded bug, put back, must make its golden suite fail | `parity/mutate.py` | before each minor release, and when a mutation point changes (local: needs the golden corpus and a GPU) |
-| Broken exchanges | a test algorithm on several parts, built with one planted error in the exchange between them, must fail conformance check C13 or C14 | CTests `parts.mutation.<name>` (labels `gpu`, `mutation`, `parts`) | every run of the GPU tests (local: needs a GPU) |
+| Broken exchanges | a test algorithm on several parts, built with one planted error in the exchange between them, must fail conformance check C13 or C14 | CTests `parts.mutation.<name>` (labels `gpu`, `mutation`, `parts`) | every run of the GPU tests, and with parts on two cards in the step `two-gpu` of `ci/gpu_local.sh` (local: needs a GPU) |
 | Long property runs | the Hypothesis properties with many more, non-derandomized examples | profile `full` of `python/tests/conftest.py`, `.github/workflows/property.yml` | weekly, on demand |
 | The weekly harmonic oracle | label_propagation's labels against `dyng::testing::harmonic_solution` at delta 1e-4 on sequential 50k, both schedules (AD7: mean \|F - F*\| <= 2000 delta, the PCG converged; CI checks delta 1e-6 through the tests) | `ci/oracle_weekly.sh`, `.github/workflows/oracle.yml` | weekly, on demand |
 

@@ -30,6 +30,13 @@ Before 0.1.0 anything may change.
   the batch, the one after it, or the edges the batch leaves alone; a graph that the rows of the
   running pass cannot show does not compile. Internal; no engine uses it yet, and the existing
   engines keep their own readers.
+- Internal, the base of multi-GPU support (ADR 0131): parts, which are what one GPU does in a run on
+  several, and of which several may share one card (`cpp/src/framework/parts.hpp`), and the views through
+  which their kernels reach each other's memory (`part_access.cuh`). With them come the conformance
+  checks C13 (every number of parts gives the result of one device), C14 (no access that was not
+  declared, no value that was never sent) and C15 (a build with a broken exchange is rejected), and
+  `ci/two_gpu.sh`, the step `two-gpu` of `ci/gpu_local.sh`, which a release certificate needs from 0.5
+  on. No algorithm runs on parts yet; no public name, kernel, result or default changes.
 
 ### Changed
 
