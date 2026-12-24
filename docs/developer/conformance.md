@@ -60,8 +60,8 @@ backends) and, in CUDA builds, `dyng_<name>_conformance_cuda_tests` (labels `gpu
 | C10 | `dyng::update(res, g, batch, r1, r2)` (both result orders) equals each algorithm's update alone on a graph of its own, for every other registered algorithm of the build on the same graph type and backend, under the three semantics (the defaults, `deletions_first = false`, `set()`) with the batches mixed, cancel and grow; a result left out is stale afterwards |
 | C11 | stale results are detected: after a separate `g.apply()`, on another graph with the same edges and version, and on its own graph after the result moved on with a clone (ADR 0006, "Graph identity") |
 | C12 | non-default streams (CUDA): two non-blocking streams, alternated between updates, give the host backends' results |
-| C13 | the algorithm on several parts (CUDA) gives the result of one device, and that of the independent oracle: 1, 2, 4 and 8 parts on one card and, if a second one is visible, 2, 4 and 8 parts that alternate between the two; after `compute()` and after each of three batches, for every preset, the small and medium sizes and every batch mix. The kernels run as in a release: unchecked, without poison. Skipped where the traits have no `parts_run`, which is every algorithm today |
-| C14 | the same runs with checked kernels, once with each poison: no access is refused, and the result holds the same bytes with both. Skipped as C13 |
+| C13 | the algorithm on several parts (CUDA) gives the result of one device, and that of the independent oracle: 1, 2, 4 and 8 parts on one card and, if parts can lie on a second one too, 2, 4 and 8 parts on both; after `compute()` and after each of three batches, for every preset, the small and medium sizes and every batch mix. The kernels run as in a release: unchecked, without poison. Skipped where the traits have no `parts_run`, which is every algorithm today |
+| C14 | the same runs with checked kernels, once with each poison: no access is refused, neither in a batch nor when the result is collected, and the two results are the same. They are compared at the algorithm's level: with `==`, and for `determinism::tolerance` with the traits' `compare`, because two runs of such an algorithm may differ by themselves. Skipped as C13 |
 | C15 | not in the suite, because it needs a build of its own for each error: an engine with one planted error in the exchange between its parts must fail C13 or C14, and the same build without an error must pass both (CTests `parts.mutation.<name>`, labels `gpu`, `mutation`, `parts`) |
 
 C13 to C15 are described in [Checks of code on several parts](#checks-of-code-on-several-parts).
@@ -128,7 +128,9 @@ the requirements on `hypergraph_properties` (ADR 0044). The kit then runs the sa
   the inserted ids distinct, below the bound and holding the inserted hyperedges;
 - **C10** with every other algorithm on the same hypergraph type, under `erase_first` /
   `escher_gpu()` and `insert_first` / `mosp_escher()`;
-- **C11, C12** as for graphs.
+- **C11, C12** as for graphs;
+- **C13, C14**, once an engine runs on parts, with a `hyperedge_batch_view<V, W>` in
+  `parts_run::step()` ([Checks of code on several parts](#checks-of-code-on-several-parts)).
 
 A test-only algorithm (one the library does not register) gives its registry entry in
 `static const algorithm_info* registry_entry()` and its C10 partners in `using test_partners =
@@ -184,34 +186,49 @@ struct parts_run {
   // compute(). One part per entry of `devices`; equal entries share a card. The engine starts its
   // checked kernels if options.checked says so. The graph lies on the sequential backend.
   parts_run(const std::vector<int>& devices, const part_options& options, graph_t g);
-  void step(const edge_batch_view<V, W>& batch);  // update()
+  void step(const edge_batch_view<V, W>& batch);  // update(); the batch view of the container
+  void poison_scratch();                          // part_group::poison_scratch()
   snapshot take();                                // the whole result, collected from all parts
   std::vector<part_violation> violations();       // part_group::violations()
   std::vector<part_counters> counters();          // part_group::counters()
 };
 ```
 
-C13 also reads the counters: one set per part, and no part counts bytes that it wrote for itself or
-for a part that does not exist.
+`step()` takes the batch view of the algorithm's container: `edge_batch_view<V, W>` for a graph
+algorithm, `hyperedge_batch_view<V, W>` for one on hypergraphs.
 
-With one card the tests compare the placements on that card and pass. With
-`DYNG_TEST_REQUIRE_TWO_GPUS=1` a missing second card is a failure. `ci/two_gpu.sh`, the step
-`two-gpu` of `ci/gpu_local.sh`, sets it and shows the tests both cards.
+C13 also reads the counters: one set per part, and no part counts bytes that it wrote for itself or
+for a part that does not exist. C14 calls `poison_scratch()` before every batch, because the workspaces
+that a part keeps still hold the values of the batch before, and one that nobody sent this time would
+look sent. An array that the engine itself keeps is the engine's to look after: it puts the poison back
+where a value is no longer valid.
+
+A second card counts only if parts can lie on it (`usable_cards()` in
+`cpp/tests/framework/parts_support.hpp`), so two visible cards without peer access are like one: the
+tests compare the placements on the first card and pass. With `DYNG_TEST_REQUIRE_TWO_GPUS=1` that is a
+failure. `ci/two_gpu.sh`, the step `two-gpu` of `ci/gpu_local.sh`, sets it and shows the tests both
+cards.
 
 **What each check finds.** No single one finds everything:
 
 | Error | C13 | C14 |
 |---|---|---|
 | a value that was never sent to a part | if it changes the result | yes: a checked view finds the poison (`poisoned`), or the results with the two poisons differ |
-| an access through a view to an array that is closed to other parts | not on one card, where the read gives the right value | yes: `not_declared`, with the name of the array |
+| an access through a view that the array does not declare | not on one card, where the read gives the right value | yes: `not_declared`, with the name of the array |
 | an index outside an array, through a view | if it changes the result | yes: `out_of_range` |
 | a copy that was right once and missed a later change | yes: the result is wrong | no: the copy holds a real value |
-| a raw pointer into the private memory of another part | **only on two cards**: there the kernel ends with `cudaErrorIllegalAddress`. On one card it reads whatever is there, and that is the right value as soon as the owner has written it | the same |
+| a raw pointer into the private memory of another part | **only if the two parts lie on different cards**: there the kernel ends with `cudaErrorIllegalAddress`. On one card it reads whatever is there, and that is the right value as soon as the owner has written it | the same |
+| a raw access to a shared array against its declaration | only if the result is wrong: the shared memory is open to all parts, for loads and for stores | the same |
 | an error in the order of an exchange, such as a missing barrier | by luck | by luck. C15 shows with delays that the tests see such an error when it happens |
 
 A failure of C14 names the first refused access of each part, for example `not_declared: words[21],
 owner part 1, reader part 0, 25 refused accesses`. The poison is found only in entries of 4 bytes and
-more; for smaller ones the comparison of the two poisons remains.
+more; for smaller ones the comparison of the two poisons remains. In a checked run the pattern (every
+byte 0xA5) is a reserved value: an engine that stores it itself is refused at the next read.
+
+In a run on two cards some parts still share one. The placements 0, 1, 0, 1 and 0, 0, 1, 1 put any two
+of four parts on different cards once. Eight parts only alternate, so of those, two whose numbers
+differ by an even number are never apart.
 
 **Adding a broken exchange (C15).** Every rule of an exchange that the tests are said to guard gets a
 build without it. `dyng_add_exchange_mutant()` in `cpp/tests/CMakeLists.txt` makes one:
@@ -224,6 +241,9 @@ dyng_add_exchange_mutant(
   DEFINE DYNG_MUTATION_PARTS_LOST_ENTRY       # without it: the control, which must pass
 )
 ```
+
+The control runs every test to its end, where an error stops at the first difference, so it takes the
+longest. `SHARDS <n>` divides the tests of a control into `n` CTests that run side by side.
 
 1. Put the error into the engine under `#ifdef DYNG_MUTATION_PARTS_<NAME>`, as one line that is
    missing or different. Nothing else may depend on the macro.

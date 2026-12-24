@@ -338,6 +338,8 @@ for (const part_violation& v : parts.violations()) { ... }  // waits for all par
 | `make_array(name, access, sizes)` | an array with a piece in the memory of every part. `access` says what the *other* parts may do with a piece: nothing (`own`), load (`peers_read`) or store (`peers_write`) |
 | `part_array::own(p)`, `view<checked>(reader, owner)`, `ghost<checked>(p)` | a piece for its own part; the piece of `owner` for the kernels of `reader`; a piece that holds copies of values that others own |
 | `report(part)`, `counters()`, `violations()` | what the kernels of a part count (exchanges, entries read, bytes for each part) and the accesses that a checked view refused |
+| `held_bytes(device)`, `trim_memory()` | what the pools of the group hold on a card, and giving back what is unused |
+| `poison_scratch()` | between two updates of a run with poison: the workspaces of the parts become new memory, which is filled again |
 
 **Rules for an engine:**
 
@@ -346,24 +348,46 @@ for (const part_violation& v : parts.violations()) { ... }  // waits for all par
   starts the instance that `options().checked` names. There is no build option for the checks. The
   unchecked view is a pointer and the plain access: `cpp/tests/framework/part_access_probe.cu` holds
   pairs of kernels, through the view and by hand, whose machine code is compared.
-- A copy that is no longer valid gets the poison back (`options().poison`). Otherwise the old value
-  hides that the new one was never sent.
+- An entry has no padding, because the poison test looks at its bytes. The compiler can tell for
+  integers. A struct with a floating-point member says it itself: specialize
+  `entry_without_padding` for it, and assert its size.
+- **The word that a part waits for** is read with `load_now()` and written with `store_now()`. `load()`
+  and `store()` are plain accesses, and the compiler may take a plain load out of a loop: the kernel
+  then never sees the change. Neither of the two orders the entries around it. That takes a fence for
+  the whole system (`cuda::thread_scope_system`) between the entries and the word, on both sides.
 - Every loop that waits for another part has a time limit and ends with an error on all parts. **The
-  limit is not `clock64() - start`.** An illegal memory access of any process sets the clock of the
-  card back to 0, for the kernels of all processes, and the difference is then negative for minutes.
-  Add up the forward steps of the clock, as `cycle_count` in `cpp/tests/framework/parts_support.hpp`
-  does.
-- An array ends before its group. Its end waits for all parts, because the stream of its owner does
-  not know whether a kernel of another part still reads it.
+  limit is not `clock64() - start`.** An illegal memory access of any process can set the clock of the
+  card whose kernel made it back to 0, for the kernels of all processes, and the difference is then
+  negative for minutes. Add up the forward steps of the clock, as `cycle_count` in
+  `cpp/tests/support/cycle_count.hpp` does.
+- What comes from another part is checked before it is used: an id against the number of vertices and
+  its owner, a count against the capacity of the inbox. A wrong one stops all parts.
+- **An update that has begun and not ended well leaves the engine without a valid state**, also after an
+  `out_of_memory_error`. Mark that before the first allocation, or the next call takes the new edges
+  for done and returns a wrong result.
+- **Count once per thread at the end of the kernel**, or at most once per warp and round. Every call of
+  a `part_report` is an atomic on one address, in a release too, and one per thread and round costs
+  far more than the round's barrier.
+- **Make arrays when a graph is built or grows, not in an update**, and never while a kernel runs that
+  waits for another part. An array that others may use waits when it is made for the parts that get a
+  piece, and when it ends for all parts, because the stream of its owner does not know whether a
+  kernel of another part still reads it. Scratch is `own` or a buffer of `res(part)`; neither waits.
+- A pool keeps what is freed, and none uses the memory of another one. A card holds the sum of the
+  peaks of its pools: one per part on it, and the shared one. When the card has no memory left, the
+  group gives back what is unused and tries once more.
+- An array ends before its group.
 - One host thread uses a group at a time.
 
 **What the checks find, and what they do not.** The checked view finds an access that was not
-declared or is out of range, and the poison finds a value that nobody sent. **On one card nothing
-finds a raw pointer into the private memory of another part:** the parts share an address space, and
-the pointer reads the right value once its owner wrote it. On two cards the kernel ends with
-`cudaErrorIllegalAddress`. No check of an access finds a copy that was right once and missed a later
-change; only a wrong result shows it. Conformance checks C13 to C15 put this together
-({doc}`conformance`, "Checks of code on several parts").
+declared or is out of range. The poison finds a value that nobody sent, in new memory: the checked
+view knows the pattern in entries of 4 bytes and more, where it is a reserved value, and for smaller
+ones the comparison of the two poisons remains. **Between two parts on one card nothing finds a raw
+pointer into the private memory of the other:** they share an address space, and the pointer reads the
+right value once its owner wrote it. If they lie on different cards the kernel ends with
+`cudaErrorIllegalAddress`. **Nothing finds a raw access to a shared array against its declaration,** on
+no number of cards: the shared memory is open for loads and for stores. No check of an access finds a
+copy that was right once and missed a later change; only a wrong result shows it. Conformance checks
+C13 to C15 put this together ({doc}`conformance`, "Checks of code on several parts").
 
 **On two cards.** `ctest -L parts` runs everything that the visible cards allow. `ci/two_gpu.sh`
 runs the tests with the labels `gpu` and `parts` with two cards and accepts no skipped test; it is

@@ -211,6 +211,9 @@ ctest --preset dev-cuda -R '^parts.mutation'                         # each erro
 ctest --preset dev-cuda -R '^parts.mutation' --repeat until-fail:20  # after a change of an exchange
 ```
 
+The control is four CTests, `control_1of4` to `control_4of4`, one for each of its tests: it runs them
+all to their end and would otherwise set the time of the whole step.
+
 {doc}`conformance` says how to add an error, and what the checks cannot find.
 
 ## Long property runs

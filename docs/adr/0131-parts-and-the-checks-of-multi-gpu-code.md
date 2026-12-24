@@ -17,8 +17,8 @@ its reader looked, a read of memory that lies on another card. The checks for th
 before the first engine does, and they have to run where dynG is developed: hosted CI has no GPU, and
 many machines have one.
 
-Three facts shape the decision. They were measured on two cards joined by NVLink, with driver
-590.48.01 and CUDA 13.1.
+Four facts shape the decision. They were measured on two RTX A5000 cards joined by NVLink, with
+driver 590.48.01 and CUDA 13.1.
 
 - Kernels that wait for each other must all be resident, or the one that is missing never starts.
 - The library allocates from memory pools (`cudaMallocAsync`). `cudaDeviceEnablePeerAccess` does not
@@ -26,6 +26,9 @@ Three facts shape the decision. They were measured on two cards joined by NVLink
   was not opened stays closed while another pool of the same card is open: a kernel on the other card
   that reads it ends with `cudaErrorIllegalAddress`.
 - Kernels of one process on one card share an address space. Between them no pool is closed.
+- An illegal memory access of a kernel can set `clock64()` back to about 0 for the kernels of all
+  processes on the card whose kernel made the access. That was seen in 4 of 6 runs. The other
+  processes are not disturbed otherwise.
 
 ## Decision
 
@@ -41,8 +44,15 @@ Three facts shape the decision. They were measured on two cards joined by NVLink
    cards without peer access, before anything is allocated.
 3. **Private and shared memory.** What a part allocates for itself comes from a *private* pool that no
    other card can reach. An array that other parts may read (`peers_read`) or write (`peers_write`)
-   comes from a *shared* pool that is open to the cards of the group. So the hardware guards the
-   declaration as soon as the parts lie on different cards.
+   comes from a *shared* pool that is open to the cards of the group. So the hardware guards one
+   thing: `own` memory against parts on another card. It does not guard it against parts on the same
+   card, and it does not tell `peers_read` from `peers_write`, because the shared pool is open for
+   loads and for stores. **A pool keeps what is freed, and none uses the memory of another.** A card
+   holds the sum of the peaks of its pools, not the peak of their sum: `held_bytes()` tells how much,
+   and `trim_memory()` gives back what is unused. An allocation that the card has no memory for does
+   that once by itself before it throws `out_of_memory_error`. Making or ending an array that others
+   may use waits for kernels, so an engine does it when its graph is built or grows and not in an
+   update; scratch is `own` or comes from `res(part)`, which wait for nothing.
 4. **A view for every access to another part.** A kernel reaches the array of another part through
    `remote_view`, and its own copies of values that others own through `ghost_view`
    (`part_access.cuh`). The checked form tests the declaration, the range and the poison, and reports
@@ -50,24 +60,39 @@ Three facts shape the decision. They were measured on two cards joined by NVLink
    compiles to the same instructions. **`checked` is a template parameter of the engine and no build
    option.** An option would be off in some preset, and the check that a test asks for would then
    check nothing there without a word. The parity build of a release is such a preset.
-5. **Poison.** On request every allocation of a group is filled before anyone gets the pointer, once
-   with a pattern that the checked views know, once with zeros. A result that differs between the two
-   depends on memory that nobody wrote.
+5. **Poison.** On request every allocation of a group is filled, once with a pattern that the checked
+   views know, once with zeros. A result that differs between the two depends on memory that nobody
+   wrote. The fill is queued on the stream of the allocation before the pointer is returned, so it
+   comes before all later work on that stream; an array that other parts may use is returned only when
+   it is done. Two limits follow:
+   - The pattern (every byte 0xA5) is tested in entries of 4 bytes and more only, and there it is a
+     reserved value: a checked run reports an entry that holds it, also if an engine stored it.
+   - New memory is filled, and nothing else. The workspaces that a part keeps from one update to the
+     next (ADR 0015) hold the values of the update before. `poison_scratch()` lets go of them, and C14
+     calls it before every batch. An array that an engine keeps gets the poison back from the engine,
+     wherever a value is no longer valid.
 6. **What each check finds.** None finds everything, so all of them run:
 
    | Error | Checked view | Poison | A second card | Result against one device |
    |---|---|---|---|---|
-   | a view of an array that is closed to other parts | yes | - | yes | only if the value is wrong |
+   | a view of an array that is closed to other parts | yes | - | if the two parts lie on different cards | only if the value is wrong |
+   | a load through a view of a `peers_write` array, or a store through one of a `peers_read` array | yes | - | no | only if the value is wrong |
    | an index outside an array, through a view | yes | - | - | only if the value is wrong |
-   | a value that nobody sent | with the poison pattern | yes | - | only if it matters |
-   | a raw pointer into the private memory of another part | no | only until the owner writes it | **yes, and on one card nothing else does** | on one card the value is right |
+   | a value that nobody sent | with the poison pattern, in entries of 4 bytes and more | yes, in new memory (item 5) | - | only if it matters |
+   | a raw pointer into the private memory of another part | no | only until the owner writes it | **yes, if the two parts lie on different cards; otherwise nothing does** | on one card the value is right |
+   | a raw access to a shared array against its declaration | no | only until the owner writes it | no: the shared pool is open for both | only if the value is wrong |
    | a copy that was right once and missed a later change | no: it holds a real value | no | no | yes |
    | an error in the order of an exchange | no | by luck | by luck | by luck; item 7 |
 
-   In particular, **on one card a raw pointer into the private memory of another part is not found.**
+   In particular, **between two parts on one card a raw pointer into private memory is not found.**
+   That holds in a run on two cards as well, for the parts that share one. The tests therefore place
+   four parts as 0, 1, 0, 1 and as 0, 0, 1, 1: any two of them lie apart in one of the placements. Of
+   eight parts, which only alternate, two whose numbers differ by an even number never do.
 7. **Three conformance checks** (`docs/developer/conformance.md`). C13: 1, 2, 4 and 8 parts give the
    result of one device and of the oracle, after `compute()` and after every batch. C14: the same runs
-   with checked kernels and both poisons refuse no access and give the same bytes. C15: an engine with
+   with checked kernels and both poisons refuse no access and give the same result: the same values,
+   or, for an algorithm that promises only a tolerance (`determinism::tolerance`), results within it,
+   because two runs of such an algorithm may differ without an error. C15: an engine with
    one planted error in its exchange fails C13 or C14, and the same build without an error passes.
    An error in the order must fail every time and not by luck, so the engine of C15 waits at named
    points. **The control waits at the same points:** it and a build with an error differ in one macro,
@@ -80,11 +105,12 @@ Three facts shape the decision. They were measured on two cards joined by NVLink
    needs it passed** (`parity/certify.py`, `GPU_LOCAL_STEPS`): 0.5 is the first series that is to run
    on several GPUs, and by item 6 one kind of error shows only there. Certificates of 0.4 do not
    change.
-9. **Time limits of a waiting kernel.** Every loop that waits for another part has a limit, so a part
-   that is missing is an error on all others and no hang. The limit must not be `clock64() - start`:
-   an illegal memory access of any process sets the clock of the card back to 0 for the kernels of
-   all processes, and the difference is then negative for minutes. A limit adds up the forward steps of
-   the clock (`cycle_count` in `cpp/tests/framework/parts_support.hpp`).
+9. **Waiting for another part.** The word that a part waits for is read with `load_now()` and written
+   with `store_now()`: the compiler may take a plain load out of the loop. Every such loop has a limit,
+   so a part that is missing is an error on all others and no hang. The limit must not be
+   `clock64() - start`: after a reset of the clock (Context) the difference is negative for minutes. A
+   limit adds up the forward steps of the clock (`cycle_count` in
+   `cpp/tests/support/cycle_count.hpp`).
 10. **Nothing of this is public, and no engine uses it.** A `part_group` creates one stream per part.
     It is the one place in the library that creates streams, and no public call reaches it, so the
     promise in `dyng/core/resources.hpp` that dynG creates none still holds.
@@ -98,6 +124,10 @@ Three facts shape the decision. They were measured on two cards joined by NVLink
   and the pull request says so.
 - The gate now uses a second card for a few minutes. The step takes the shared lock like every other
   heavy step, so it does not overlap a timing run.
+- **The step can disturb other programs on the test GPU.** `parts.private_memory_faults` makes an
+  illegal access there on purpose, which can reset the clock for all kernels on that card (Context).
+  The shared lock does not prevent it, because others may hold it too. A kernel that waits by
+  `clock64() - start` may then wait for minutes. In this repository none is left.
 - The test that reads private memory on another card ends its own process on purpose
   (`parts.private_memory_faults`). It runs alone in a CTest run, because of item 9, and is not in the
   list of executables for memcheck, which would report the access.
