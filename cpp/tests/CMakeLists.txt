@@ -1077,7 +1077,8 @@ endfunction()
 # lean_engine.cu, DYNG_MUTATION_CUDA_LEAN_<NAME>) must make cycle_count_lean_test.cpp fail. A mutant
 # is lean_engine.cu compiled again, for one architecture; every other object of the library and the
 # suite are built once and shared. CTests cycle_count.mutation.cuda.lean_<name>, labels
-# gpu;mutation;cycle_count, with the control copy lean_control, which must pass.
+# gpu;mutation;cycle_count, with the control copy lean_control, which must pass. The mutants leave
+# out the cases that take longest; the others must kill them, and the control copy runs them all.
 if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
   get_property(_dyng_modules GLOBAL PROPERTY DYNG_MODULE_TARGETS)
   set(_dyng_lean_objects "$<FILTER:$<TARGET_OBJECTS:dyng_cycle_count>,EXCLUDE,lean_engine>")
@@ -1111,6 +1112,8 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
       "insertions_missing|DYNG_MUTATION_CUDA_LEAN_INSERTIONS_MISSING|fail"
       "hits_dropped|DYNG_MUTATION_CUDA_LEAN_HITS_DROPPED|fail"
       "hub_tail_dropped|DYNG_MUTATION_CUDA_LEAN_HUB_TAIL_DROPPED|fail"
+      "no_equal_middle|DYNG_MUTATION_CUDA_LEAN_NO_EQUAL_MIDDLE|fail"
+      "table_part_twice|DYNG_MUTATION_CUDA_LEAN_TABLE_PART_TWICE|fail"
   )
   set(_dyng_lean_targets ${_lib} ${_suite})
   foreach(_entry IN LISTS _dyng_lean_mutants)
@@ -1118,6 +1121,10 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
     list(GET _mutant 0 _name)
     list(GET _mutant 1 _define)
     list(GET _mutant 2 _expect)
+    set(_filter "")
+    if(_expect STREQUAL "fail")
+      set(_filter "-*RandomChainsWithSmallChunks*:*TheChoiceOfThePath*:*ALargeBatch*:*SteadyState*")
+    endif()
     set(_exe dyng_cycle_count_lean_mutant_${_name})
     add_executable(
       ${_exe} "${PROJECT_SOURCE_DIR}/cpp/src/algorithms/cycle_count/lean_engine.cu"
@@ -1131,7 +1138,7 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
     list(APPEND _dyng_lean_targets ${_exe})
     add_test(NAME cycle_count.mutation.cuda.lean_${_name}
              COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
-                     -DNAME=cuda.lean_${_name} -P
+                     -DNAME=cuda.lean_${_name} "-DFILTER=${_filter}" -P
                      "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
     )
     set_tests_properties(
@@ -2177,6 +2184,39 @@ foreach(_dyng_algorithm IN LISTS _dyng_algorithms)
     target_include_directories(${_target} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   endforeach()
 endforeach()
+
+# C4 of the kit compares the lean engine of cycle_count and does not leave it out: the mutant
+# weak_ownership of that engine (above; its object, linked a second time) must fail there. The
+# control is dyng_cycle_count_conformance_cuda_tests. The mutants' library brings the oracle of
+# cycle_count alone, so the other algorithms are compiled out of the suite.
+if(TARGET dyng_cycle_count_lean_mutant_weak_ownership)
+  set(_exe dyng_cycle_count_lean_mutant_weak_ownership_c4)
+  set(_mutant $<TARGET_OBJECTS:dyng_cycle_count_lean_mutant_weak_ownership>)
+  add_executable(
+    ${_exe} algorithms/cycle_count/cycle_count_conformance_test.cpp
+            conformance/allocation_counter.cpp "$<FILTER:${_mutant},INCLUDE,lean_engine>"
+  )
+  target_compile_features(${_exe} PRIVATE cxx_std_17)
+  target_compile_definitions(${_exe} PRIVATE DYNG_ALGORITHM_CYCLE_COUNT=1 DYNG_TEST_CUDA=1)
+  target_include_directories(
+    ${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/include" "${DYNG_GENERATED_INCLUDE_DIR}"
+                    "${PROJECT_SOURCE_DIR}/cpp/src"
+  )
+  target_link_libraries(${_exe} PRIVATE dyng_cycle_count_lean_mutant_library dyng_test_support
+                                        GTest::gtest GTest::gtest_main)
+  dyng_set_warnings(${_exe})
+  dyng_enable_sanitizers(${_exe})
+  dyng_set_cuda_options(${_exe})
+  add_test(NAME cycle_count.mutation.cuda.lean_weak_ownership_c4
+           COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=fail
+                   -DNAME=cuda.lean_weak_ownership_c4 -DFILTER=*C4* -P
+                   "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+  )
+  set_tests_properties(
+    cycle_count.mutation.cuda.lean_weak_ownership_c4
+    PROPERTIES LABELS "gpu;mutation;cycle_count;conformance" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
+  )
+endif()
 
 # triad_count's kit: the suites of StatHyper's types beside the h_motif suite, and in C10 the
 # kit's hypergraph fake as a partner, whose CUDA counts are kernels.
