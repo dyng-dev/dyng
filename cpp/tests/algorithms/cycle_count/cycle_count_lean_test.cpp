@@ -47,6 +47,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <random>
 #include <set>
@@ -1065,6 +1066,9 @@ TYPED_TEST(CycleCountLeanTyped, RandomChainsWithSmallChunks) {
         divided += chain.counters(3).groups > 2 ? 1 : 0;
       }
     }
+  }
+  if (std::getenv("DYNG_TEST_SEED") != nullptr) {
+    return;  // the replay of one seed has one bound, and the tables are used only at a bound of 5
   }
   EXPECT_GT(splits, 0) << "no pass needed more than one chunk";
   EXPECT_GT(repeated, 0) << "no scan was repeated";
