@@ -349,40 +349,45 @@ TEST(CbstCompactLockstepLarge, CompactAfterEveryOpOfTheSmallSets) {
 }
 
 // Every preset's store against the host model's same preset on every operation of the four small
-// golden sets (M8a review; ci/gpu_local.sh runs it next to the criterion-10(c) replay).
-TEST(CbstPolicyLockstepLarge, EveryPresetOnTheSmallSets) {
+// golden sets (M8a review; ci/gpu_local.sh runs it next to the criterion-10(c) replay). One test
+// per preset, so that ci/split_gtest.py can run them side by side.
+class CbstPolicyLockstepLarge : public ::testing::TestWithParam<const char*> {};
+
+TEST_P(CbstPolicyLockstepLarge, EveryOpOfTheSmallSets) {
   if (!device_available()) GTEST_SKIP() << "no CUDA device";
+  const std::string preset = GetParam();
   const fs::path root = scratch() / "goldens" / "cbst_trace";
   if (!fs::is_directory(root)) GTEST_SKIP() << "no CBST trace golden sets under " << root;
   const fs::path tmp = scratch() / "runs";
   fs::create_directories(tmp);
-  for (const char* preset : presets) {
-    lockstep_result total;
-    for (const char* set :
-         {"escher_gpu_test", "escher_gpu_targeted", "mosp_escher_test", "mosp_escher_targeted"}) {
-      if (!fs::is_directory(root / set)) GTEST_SKIP() << "no set " << set;
-      std::vector<fs::path> traces;
-      for (const auto& c : fs::directory_iterator(root / set))
-        if (fs::is_regular_file(c.path() / "trace.cbt.zst"))
-          traces.push_back(c.path() / "trace.cbt.zst");
-      std::sort(traces.begin(), traces.end());
-      for (const fs::path& path : traces) {
-        SCOPED_TRACE(std::string(preset) + " " + path.string());
-        trace_source source(path.string(), tmp.string());
-        const lockstep_result r = lockstep(source.reader(), preset, false);
-        EXPECT_TRUE(r.problems.empty()) << describe(r);
-        total.ops += r.ops;
-        total.growths += r.growths;
-        total.moved_back += r.moved_back;
-        total.stopped_trees += r.stopped_trees;
-        total.dead_key_stops += r.dead_key_stops;
-        total.undefined_stops += r.undefined_stops;
-      }
+  lockstep_result total;
+  for (const char* set :
+       {"escher_gpu_test", "escher_gpu_targeted", "mosp_escher_test", "mosp_escher_targeted"}) {
+    if (!fs::is_directory(root / set)) GTEST_SKIP() << "no set " << set;
+    std::vector<fs::path> traces;
+    for (const auto& c : fs::directory_iterator(root / set))
+      if (fs::is_regular_file(c.path() / "trace.cbt.zst"))
+        traces.push_back(c.path() / "trace.cbt.zst");
+    std::sort(traces.begin(), traces.end());
+    for (const fs::path& path : traces) {
+      SCOPED_TRACE(preset + " " + path.string());
+      trace_source source(path.string(), tmp.string());
+      const lockstep_result r = lockstep(source.reader(), preset, false);
+      EXPECT_TRUE(r.problems.empty()) << describe(r);
+      total.ops += r.ops;
+      total.growths += r.growths;
+      total.moved_back += r.moved_back;
+      total.stopped_trees += r.stopped_trees;
+      total.dead_key_stops += r.dead_key_stops;
+      total.undefined_stops += r.undefined_stops;
     }
-    std::printf("policy lockstep %s\n", describe_policy(preset, total).c_str());
-    EXPECT_GT(total.ops, 10000);
   }
+  std::printf("policy lockstep %s\n", describe_policy(preset, total).c_str());
+  EXPECT_GT(total.ops, 10000);
 }
+
+INSTANTIATE_TEST_SUITE_P(Presets, CbstPolicyLockstepLarge, ::testing::ValuesIn(presets),
+                         [](const auto& test) { return std::string(test.param); });
 #endif
 
 }  // namespace

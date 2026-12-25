@@ -35,6 +35,8 @@
 #              tests (randomized suites with DYNG_TEST_SEEDS=2). Tests that make CUDA API calls
 #              fail on purpose (suite CudaApiErrors) run in a second pass without API-error
 #              reporting; every other test must be free of API errors as well as of memory errors.
+#              The five slowest executables run as several processes side by side, with the same
+#              tests (ci/split_gtest.py)
 #   synccheck  compute-sanitizer --tool synccheck on the CUDA sssp suite (dyng_sssp_cuda_tests) and
 #              the CUDA mosp suite (dyng_mosp_cuda_tests, DYNG_TEST_SEEDS=2):
 #              no barrier errors, and every test must pass under the sanitizer's scheduling, which
@@ -377,7 +379,22 @@ if ! skipped memcheck; then
     for exe in "${executables[@]}"; do
       [ -n "${exe}" ] || continue
       echo "--- $(basename "${exe}")"
-      if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize "${sanitizer}" --tool memcheck \
+      # The slowest ones (14 to 122 min each as one process) run as one process per suite, or per
+      # test where the suites have few tests; ci/split_gtest.py counts them.
+      split=""
+      case "$(basename "${exe}")" in
+        dyng_label_propagation_conformance_cuda_tests | dyng_triad_count_conformance_cuda_tests | \
+          dyng_hypergraph_kit_cuda_tests) split=suite ;;
+        dyng_cbst_compact_large_tests | dyng_label_propagation_checker_cuda_tests) split=test ;;
+      esac
+      if [ -n "${split}" ]; then
+        if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize python3 ci/split_gtest.py \
+          --by "${split}" --exe "${exe}" --filter='-CudaApiErrors.*' \
+          --gtest-arg=--gtest_brief=1 -- "${sanitizer}" --tool memcheck --leak-check full \
+          --error-exitcode 1; then
+          memcheck_ok=0
+        fi
+      elif ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize "${sanitizer}" --tool memcheck \
         --leak-check full --error-exitcode 1 "${exe}" --gtest_filter='-CudaApiErrors.*' \
         --gtest_brief=1; then
         memcheck_ok=0
@@ -525,7 +542,8 @@ if ! skipped cbst; then
   # compact() after every op of the small sets, and every preset without compactions, in
   # lockstep with the host model (M8a step 4; the policy lockstep of the M8a review).
   if [ -x "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests" ] &&
-    heavy "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests"; then
+    heavy python3 ci/split_gtest.py --by test \
+      --exe "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests"; then
     record "cbst lockstep with the host model (compact after every op; every preset)" passed
   else
     record "cbst lockstep with the host model (compact after every op; every preset)" FAILED
