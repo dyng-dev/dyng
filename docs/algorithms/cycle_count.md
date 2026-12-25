@@ -471,18 +471,51 @@ edges s -> t of a phase:
 A lookup is a binary search in a sorted row. The length 5 therefore costs two hops from both ends of
 a changed edge instead of three hops from one end.
 
-*The rule for bounds 3 and 4.* Before the commit the engine adds up W, the hops of all walks: Σ d+(t)
-for bound 3, and Σ d+(t) + Σ over a in N+(t) of d+(a) for bound 4, over the deleted and the inserted
-edges and with the degrees of G_t. It walks if W < m / 25 + 200,000 and scans otherwise. So small
-batches walk, and the cost of the scan does not grow with the batch. The two constants come from an
-earlier implementation, measured on one GPU; they are not tuned for this one.
+*The rule for bounds 3 and 4.* Before the commit the engine adds up W, the hops of all walks: Σ
+d+(t) for bound 3, and Σ d+(t) + Σ over a in N+(t) of d+(a) for bound 4, over the deleted and the
+inserted edges and with the degrees of G_t. It walks if W < m / 25 + 200,000 and scans otherwise. So
+small batches walk, and the cost of the scan does not grow with the batch. The two constants come
+from an earlier implementation and were kept. Over 55 batches on 8 graphs (the machine and the
+commit of the next table, medians of 10) an update with the rule took on average 5.7 % longer than
+one that is told the better way, and at worst 36 % longer (GitHub, bound 3, 30,000 changes: 2.71 ms
+instead of 1.99 ms). Adding up W alone takes about 1.3 %. Where the rule is wrong, it mostly scans
+although the walks would have been faster.
 
-% lean-engine-times: the table of the measured times goes here (graph, batch, bound, fused, lean,
-% scratch memory, commit, machine, clocks), and replaces the next paragraph.
+*Measured times.* One `update()` on the graph of the social network Pokec (1.6 million vertices,
+30.6 million edges), which is resident on the GPU. Half of the changes delete random edges, the
+other half insert random edges that were held out of the graph. Host clock around the call, medians
+of 20 runs after a warm-up; the batch is undone after each run. NVIDIA RTX A5000 with driver
+590.48.01 at its default clocks, commit `65ed0fad`:
 
-*Measured times.* There are none on this page yet. `parity/cycle_count_perf.py run --backend cuda
---cuda-engine lean` measures the engine on the cases of the tables above. Until then, measure both
-engines on your own graph before you choose one.
+| Bound | Changes | Cycles removed / added | `fused` (ms) | `lean` (ms) | Way taken | `lean`, walk (ms) | `lean`, scan (ms) | fused / lean |
+|---:|---:|---:|---:|---:|---|---:|---:|---:|
+| 3 | 10,000 | 15,844 / 15,744 | 3.16 | 3.02 | walk | 3.00 | 3.67 | 1.04 |
+| 3 | 100,000 | 154,915 / 157,463 | 8.91 | 7.25 | scan | 8.98 | 7.27 | 1.23 |
+| 4 | 100 | 3,065 / 2,608 | 15.28 | 1.71 | walk | 1.68 | 2.21 | 8.93 |
+| 4 | 1,000 | 31,601 / 26,820 | 23.70 | 2.36 | scan | 3.80 | 2.33 | 10.02 |
+| 4 | 10,000 | 324,673 / 337,770 | 55.49 | 4.71 | scan | 27.14 | 4.71 | 11.78 |
+| 4 | 100,000 | 3,287,807 / 3,480,032 | 376.72 | 17.20 | scan | 239.94 | 17.04 | 21.91 |
+
+The update contains Step 0 and the commit, which are the same for both engines. With a bound of 3
+the two engines are close, because the paths of the fused engine have one hop beyond the changed
+edge there. With a bound of 4 they have two, and the lean engine is 9 to 22 times as fast on this
+graph.
+
+With a bound of 5 the in-neighbour lists of the whole graph are made twice per update, so their time
+does not shrink with the batch: with few changes on a large graph it is most of the update. The
+scratch memory is what the engine holds beside the graph (1 MB = 10^6 bytes). The same machine,
+clocks and commit; on sx-mathoverflow the batch deletes the oldest edges and inserts the newest. The
+two columns of parts are read in further runs that wait for the GPU at the end of each part:
+
+| Graph | Edges | Changes | In-neighbour lists (ms) | Counting (ms) | Update (ms) | Scratch memory (MB) | Graph (MB) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| web-Google | 5,100,039 | 10,000 | 2.67 | 0.73 | 4.17 | 92 | 24 |
+| web-Google | 5,055,039 | 100,000 | 2.64 | 5.64 | 11.20 | 210 | 24 |
+| Pokec | 30,617,564 | 10,000 | 21.94 | 16.44 | 41.06 | 567 | 129 |
+| sx-mathoverflow | 222,991 | 10,000 | 0.34 | 25.15 | 26.19 | 218 | 1 |
+
+`parity/cycle_count_perf.py run --backend cuda --cuda-engine lean` measures the engine on the cases
+of the tables further above.
 
 ## 6. Limitations
 
