@@ -1143,6 +1143,10 @@ struct lean_sides {
     const device_vertex x = h.vertex;
 #if defined(DYNG_MUTATION_CUDA_LEAN_PATH_NOT_SIMPLE)
     const bool simple = x != a.source && x != p && x != q;  // t may come twice
+#elif defined(DYNG_MUTATION_CUDA_LEAN_SELF_LOOP_AT_START)
+    const bool simple = x != a.source && x != a.target && x != q;  // p -> p -> q
+#elif defined(DYNG_MUTATION_CUDA_LEAN_SELF_LOOP_AT_END)
+    const bool simple = x != a.source && x != a.target && x != p;  // p -> q -> q
 #else
     const bool simple = x != a.source && x != a.target && x != p && x != q;
 #endif

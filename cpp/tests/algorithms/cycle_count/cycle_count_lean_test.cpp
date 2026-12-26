@@ -982,6 +982,46 @@ TEST_F(CycleCountLean, HalfPathsThroughTheSameVertexAreNoCycle) {
   chain.step(cc_batch<unweighted>({{2, 0}}, {}));
 }
 
+// A graph may keep self-loops, which lie on no cycle. Every vertex of a dense graph has one here, so
+// each middle vertex x of a path p -> x -> q can also be p or q. For the deletion of 0 -> 1 the
+// lengths 3 and 4 start from the side with fewer first hops: from the target while every edge is
+// there, and from the source without two of the edges into it. At a bound of 5 both comparisons of x
+// are needed only with these two starts, and the counts of lengths 4 and 5 are wrong without them.
+TEST_F(CycleCountLean, KeptSelfLoopsLieOnNoCycle) {
+  constexpr std::int32_t n = 9;
+  const std::vector<cc_edge> into_the_source = {{2, 0}, {3, 0}};
+  const std::vector<cc_edge> changed = {{0, 1}, {4, 7}};
+  for (const bool directed : {true, false}) {
+    for (const bool fewer_into_the_source : {false, true}) {
+      std::vector<cc_edge> edges = complete_graph(n);
+      for (std::int32_t v = 0; v < n; ++v) {
+        edges.emplace_back(v, v);
+      }
+      if (fewer_into_the_source) {
+        for (const auto& [u, v] : into_the_source) {
+          edges.erase(std::find(edges.begin(), edges.end(), cc_edge{u, v}));
+          if (!directed) {
+            edges.erase(std::find(edges.begin(), edges.end(), cc_edge{v, u}));
+          }
+        }
+      }
+      dyng::graph_properties props = dyng::graph_properties::cycle_enum_compatible();
+      props.semantics.on_self_loop = dyng::batch_semantics::self_loop::keep;
+      props.directed = directed;
+      for (const int k : {3, 4, 5}) {
+        SCOPED_TRACE(::testing::Message() << "directed=" << directed << " k=" << k
+                                          << " fewer into 0: " << fewer_into_the_source);
+        engine_chain<graph_u> chain(cuda_, n, edges, props, k, every_way());
+        chain.step(cc_batch<unweighted>(changed, {}));
+        chain.step(cc_batch<unweighted>({}, changed));
+        // A self-loop that changes is on no cycle either.
+        chain.step(cc_batch<unweighted>({{0, 0}, {1, 1}, {0, 1}}, {}));
+        chain.step(cc_batch<unweighted>({}, {{0, 0}, {1, 1}, {0, 1}}));
+      }
+    }
+  }
+}
+
 // Only the pairs are cut into chunks, each with fewer walks than a launch takes.
 TEST_F(CycleCountLean, ChunksOfPairsAlone) {
   constexpr std::int32_t n = 12;

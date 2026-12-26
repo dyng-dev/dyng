@@ -1105,6 +1105,8 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
       "weak_ownership|DYNG_MUTATION_CUDA_LEAN_WEAK_OWNERSHIP|fail"
       "last_edge_unowned|DYNG_MUTATION_CUDA_LEAN_LAST_EDGE_UNOWNED|fail"
       "path_not_simple|DYNG_MUTATION_CUDA_LEAN_PATH_NOT_SIMPLE|fail"
+      "self_loop_at_start|DYNG_MUTATION_CUDA_LEAN_SELF_LOOP_AT_START|fail"
+      "self_loop_at_end|DYNG_MUTATION_CUDA_LEAN_SELF_LOOP_AT_END|fail"
       "last_chunk_dropped|DYNG_MUTATION_CUDA_LEAN_LAST_CHUNK_DROPPED|fail"
       "no_marks_after_host_commit|DYNG_MUTATION_CUDA_LEAN_NO_MARKS_AFTER_HOST_COMMIT|fail"
       "insertion_sees_deleted|DYNG_MUTATION_CUDA_LEAN_INSERTION_SEES_DELETED|fail"
