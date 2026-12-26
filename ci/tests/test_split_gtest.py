@@ -5,6 +5,7 @@ once, and a failing test, a process that dies, a lost test and an empty list all
 
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -108,6 +109,42 @@ def test_a_bad_part_fails_the_run_and_the_others_still_run(
     assert sorted(row[1] for row in log(exe)) == sorted(TESTS)
     out = capsys.readouterr().out
     assert out.count(": FAILED\n") == 2 and out.rstrip().endswith("tests ran: FAILED")
+
+
+@pytest.mark.parametrize("join", ["^Kit/", "^Alpha$", "Kit|Gamma"])
+def test_joined_suites_run_in_the_process_of_the_first_other_suite(
+    exe: Path, capsys, join: str
+) -> None:
+    assert split_gtest.main(["--exe", str(exe), "--by", "suite", "--join", join]) == 0
+    rows = log(exe)
+    assert sorted(row[1] for row in rows) == sorted(TESTS)
+    process = {row[1].rsplit(".", 1)[0]: row[0] for row in rows}
+    joined = {suite for suite in process if re.search(join, suite)}
+    first = next(suite for suite in split_gtest.parse_list(LISTING) if suite not in joined)
+    assert {process[suite] for suite in joined} == {process[first]}
+    processes = len(process) - len(joined)
+    assert len(set(process.values())) == processes
+    assert f"{processes} processes, 5 of 5 tests ran: OK" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("join", ["Nothing", "."])
+def test_a_join_of_no_suite_or_of_all_changes_nothing(exe: Path, join: str) -> None:
+    assert split_gtest.main(["--exe", str(exe), "--by", "suite", "--join", join]) == 0
+    assert sorted(row[1] for row in log(exe)) == sorted(TESTS)
+    assert len({row[0] for row in log(exe)}) == 3
+
+
+@pytest.mark.parametrize("kind", ["fail", "die", "lose"])
+def test_a_bad_joined_test_fails_the_run(exe: Path, kind: str) -> None:
+    (exe.parent / kind).write_text("Kit/Beta/0.C1_Same")
+    assert split_gtest.main(["--exe", str(exe), "--by", "suite", "--join", "^Kit/"]) == 1
+    assert sorted(row[1] for row in log(exe)) == sorted(TESTS)
+
+
+def test_join_needs_by_suite(exe: Path) -> None:
+    with pytest.raises(SystemExit) as error:
+        split_gtest.main(["--exe", str(exe), "--by", "test", "--join", "Kit"])
+    assert error.value.code == 2
 
 
 def test_an_empty_list_fails(exe: Path, capsys) -> None:
