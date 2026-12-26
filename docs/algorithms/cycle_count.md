@@ -575,7 +575,8 @@ pool, until `resources::release_workspaces()` (1 MB = 10^6 bytes):
 | 5 | 10,000 | 10,728,852 / 10,934,420 | 4,009 | 41.17 | in-rows | – | – | 265 | 567 |
 | 5 | 100,000 | 106,426,186 / 109,487,355 | 25,662 | 191 | in-rows | – | – | 266 | 677 |
 
-The update contains Step 0 and the commit. The scratch memory on every graph, `fused` / `lean` in MB:
+The update contains Step 0 and the commit. The scratch memory on every graph, `fused` / `lean` in
+MB:
 
 | Graph | Graph itself (MB) | Bound 3, 100,000 changes | Bound 4, 100,000 changes | Bound 5, 10 changes | Bound 5, 100,000 changes |
 |---|---:|---:|---:|---:|---:|
@@ -624,8 +625,11 @@ of the tables further above.
   limit and the fused engine. Without a bound it therefore works only on graphs of at most 5
   vertices. As for the limit of 64, `compute()` on a graph without edges returns the zero histogram
   before the bound is checked, and `update()` checks it on every batch.
-- The lean engine is not faster in every case, and it never needs less scratch memory than the fused
-  engine (Sections 4 and 5). `automatic` does not choose between the two: it means the fused engine.
+- The lean engine is not faster in every case. With a bound of 3 it is mostly slower, with a bound
+  of 5 its time does not shrink with the batch, so it can lose on small ones, and the rule that
+  chooses between walks and a scan is sometimes wrong. It never needs less scratch memory than the
+  fused engine (Sections 4 and 5). `automatic` does not choose between the two: it means the fused
+  engine.
 - On cuda the per-length sums on the device wrap at 2^64, as the original's do (only the host-side
   merge of an update's two phases throws `capacity_error`), and a normalized batch of 0x7f7f7f7f
   or more deletions or insertions exceeds the 32-bit change ids (`capacity_error`, nothing changed).
