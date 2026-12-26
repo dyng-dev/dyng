@@ -35,8 +35,8 @@
 #              tests (randomized suites with DYNG_TEST_SEEDS=2). Tests that make CUDA API calls
 #              fail on purpose (suite CudaApiErrors) run in a second pass without API-error
 #              reporting; every other test must be free of API errors as well as of memory errors.
-#              The five slowest executables run as several processes side by side, with the same
-#              tests (ci/split_gtest.py)
+#              Three slow executables run as several processes side by side, with the same tests
+#              (ci/split_gtest.py)
 #   synccheck  compute-sanitizer --tool synccheck on the CUDA sssp suite (dyng_sssp_cuda_tests) and
 #              the CUDA mosp suite (dyng_mosp_cuda_tests, DYNG_TEST_SEEDS=2):
 #              no barrier errors, and every test must pass under the sanitizer's scheduling, which
@@ -379,17 +379,15 @@ if ! skipped memcheck; then
     for exe in "${executables[@]}"; do
       [ -n "${exe}" ] || continue
       echo "--- $(basename "${exe}")"
-      # The slowest ones (14 to 122 min each as one process) run as one process per suite, or per
-      # test where the suites have few tests; ci/split_gtest.py counts them. The suites
-      # *KitGenerators test host code only: alone in a process they make no CUDA call, which
-      # compute-sanitizer reports as an error.
+      # Three slow ones run as one process per suite, or per test where the suites have few tests;
+      # ci/split_gtest.py counts them. The suite HypergraphKitGenerators tests host code only: alone
+      # in a process it makes no CUDA call, which compute-sanitizer reports as an error. Not split:
+      # the kit of label_propagation, the slowest of all, and its checker. Measured, both gain nothing.
       split=()
       case "$(basename "${exe}")" in
-        dyng_label_propagation_conformance_cuda_tests | dyng_triad_count_conformance_cuda_tests | \
-          dyng_hypergraph_kit_cuda_tests) split=(--by suite --join 'KitGenerators$') ;;
-        dyng_cbst_compact_large_tests | dyng_label_propagation_checker_cuda_tests)
-          split=(--by test)
-          ;;
+        dyng_triad_count_conformance_cuda_tests) split=(--by suite) ;;
+        dyng_hypergraph_kit_cuda_tests) split=(--by suite --join 'KitGenerators$') ;;
+        dyng_cbst_compact_large_tests) split=(--by test) ;;
       esac
       if [ "${#split[@]}" -gt 0 ]; then
         if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize python3 ci/split_gtest.py \
