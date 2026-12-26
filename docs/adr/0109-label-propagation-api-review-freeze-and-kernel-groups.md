@@ -242,6 +242,8 @@ included), and reads those regions again (2026-11-03, widened 2026-11-05).
    hypergraph module's (the ESCHER store, `slack_csr`, the line graph: only hypergraph algorithms
    use them). The core, `util` and `graph` modules (the containers every graph algorithm uses)
    stay registered at load.
+   *Amended 2026-12-25 (ADR 0122):* a lean engine is a second group of its algorithm, `<algo>_lean`,
+   because the default engine never runs its kernels; `cycle_count_lean` is the first.
 2. **The mechanism** (`cmake/kernel_groups.cmake`, `cmake/kernel_group_launcher.sh`,
    `cmake/kernel_group.cpp.in`, `cpp/src/core/kernel_groups.{hpp,cpp}`): the group's
    `CUDA_COMPILER_LAUNCHER` compiles each `.cu` file as before, then renames in the object (objcopy
@@ -277,7 +279,8 @@ included), and reads those regions again (2026-11-03, widened 2026-11-05).
 3. **Warm-ups.** `resources::warm_up()` keeps its frozen contract ("loads every kernel of the
    library"): it loads every group first. `detail::warm_up_kernel_groups(res, {names})` warms up
    the kernels outside every group and those of the named groups only; the compatibility tools
-   (`dyng-compat-mosp`: sssp, mosp; `dyng-compat-cycle-enum`: cycle_count; `dyng-compat-escher
+   (`dyng-compat-mosp`: sssp, mosp; `dyng-compat-cycle-enum`: cycle_count, and with
+   `--cuda-engine lean` cycle_count_lean; `dyng-compat-escher
    run`: triad_count, hypergraph) use it, so their start-up still loads every kernel they run
    before any timed region (the originals' eager loading) and nothing else. `dyng-compat-hsosp`
    (M11's) is unchanged: it still loads everything. label_propagation loads its own group at

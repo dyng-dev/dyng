@@ -18,7 +18,10 @@
 
 #include <dyng/core/copy.hpp>
 #include <dyng/core/resources.hpp>
+#include <dyng/core/types.hpp>
+#include <dyng/cycle_count.hpp>
 #include <dyng/generators/vertex_arrival.hpp>
+#include <dyng/graph/edge_batch.hpp>
 #include <dyng/graph/edge_list.hpp>
 #include <dyng/graph/graph.hpp>
 #include <dyng/graph/graph_properties.hpp>
@@ -87,9 +90,11 @@ TEST(KernelGroups, EveryAlgorithmWithCudaKernelsAndTheHypergraphsHaveAGroup) {
     EXPECT_GE(g.fatbins, 1u) << g.name;
     EXPECT_GE(g.kernels, 1u) << g.name;
   }
-  // The algorithms built in every CUDA preset (DYNG_ALGORITHMS=all) and the hypergraph containers.
-  for (const char* name : {"sssp", "cycle_count", "mosp", "dynamic_bfs", "triangle_delta",
-                           "triad_count", "hyper_sssp", "label_propagation", "hypergraph"}) {
+  // The algorithms built in every CUDA preset (DYNG_ALGORITHMS=all), the hypergraph containers, and
+  // the lean engine of cycle_count.
+  for (const char* name :
+       {"sssp", "cycle_count", "cycle_count_lean", "mosp", "dynamic_bfs", "triangle_delta",
+        "triad_count", "hyper_sssp", "label_propagation", "hypergraph"}) {
     EXPECT_EQ(names.count(name), 1u) << "no kernel group " << name;
   }
 }
@@ -112,6 +117,7 @@ TEST(KernelGroups, LoadLoadsTheNamedGroupsOnly) {
   const auto res = dyng::resources::cuda();
   kernel_groups::load({"cycle_count", "no_such_group"});
   EXPECT_TRUE(loaded("cycle_count"));
+  EXPECT_FALSE(loaded("cycle_count_lean"));
   EXPECT_FALSE(loaded("label_propagation"));
   EXPECT_FALSE(loaded("hypergraph"));
   kernel_groups::load({"cycle_count"});  // idempotent
@@ -230,6 +236,85 @@ TEST(KernelGroups, LabelPropagationLoadsItsGroupOnly) {
 }
 #endif
 
+// The lean engine of cycle_count (ADR 0122) is a group of its own. A process that never asks for it
+// loads none of its kernels, also not through a copy of a CUB template that the linker took from
+// lean_engine.cu.
+class KernelGroupsOfCycleCount : public ::testing::Test {
+ protected:
+  using graph_t = dyng::graph<std::int32_t, std::int32_t, dyng::unweighted>;
+
+  /// 0 -> 1 -> 2 -> 3 -> 0 and 2 -> 0, with set semantics: a cycle of length 3 and one of length 4.
+  static graph_t square(const dyng::resources& res) {
+    dyng::edge_list<std::int32_t, dyng::unweighted> list;
+    list.num_vertices = 4;
+    for (const auto& [u, v] :
+         std::vector<std::array<std::int32_t, 2>>{{0, 1}, {1, 2}, {2, 0}, {2, 3}, {3, 0}}) {
+      list.add_edge(u, v);
+    }
+    return graph_t::from_edges(res, list.view(), dyng::graph_properties::cycle_enum_compatible());
+  }
+
+  static dyng::cycle_count::options with(dyng::engine e) {
+    dyng::cycle_count::options opt;
+    opt.max_length = 4;
+    opt.cuda_engine = e;
+    return opt;
+  }
+
+  /// Deletes 1 -> 2 and inserts it again; returns the engine that ran.
+  static dyng::engine there_and_back(const dyng::resources& res, graph_t& g,
+                                     dyng::cycle_count::result& r) {
+    dyng::edge_batch<std::int32_t, dyng::unweighted> away;
+    away.delete_edge(1, 2);
+    dyng::edge_batch<std::int32_t, dyng::unweighted> back;
+    back.insert_edge(1, 2);
+    EXPECT_EQ(dyng::cycle_count::update(res, g, away.view(), r).cycles_removed, 2U);
+    const auto stats = dyng::cycle_count::update(res, g, back.view(), r);
+    EXPECT_EQ(stats.cycles_added, 2U);
+    return stats.engine_used;
+  }
+
+  static void expect_loaded(const std::set<std::string>& names) {
+    std::set<std::string> found;
+    for (const kernel_group_info& group : kernel_groups::list()) {
+      if (group.loaded) {
+        found.insert(group.name);
+      }
+    }
+    EXPECT_EQ(found, names);
+  }
+};
+
+TEST_F(KernelGroupsOfCycleCount, OnlyAnUpdateWithTheLeanEngineLoadsItsKernels) {
+  DYNG_SKIP_IF_NO_CUDA();
+  DYNG_SKIP_WITHOUT_KERNEL_GROUPS();
+  DYNG_SKIP_UNLESS_FRESH_PROCESS();
+  const auto res = dyng::resources::cuda();
+  graph_t g = square(res);
+  dyng::cycle_count::result r = dyng::cycle_count::compute(res, g, with(dyng::engine::automatic));
+  EXPECT_EQ(there_and_back(res, g, r), dyng::engine::fused);
+  r.set_options(with(dyng::engine::fused));
+  EXPECT_EQ(there_and_back(res, g, r), dyng::engine::fused);
+  expect_loaded({"cycle_count"});
+  r.set_options(with(dyng::engine::lean));
+  EXPECT_EQ(there_and_back(res, g, r), dyng::engine::lean);
+  expect_loaded({"cycle_count", "cycle_count_lean"});
+}
+
+// A result that is computed for the lean engine brings its kernels along, so that the first update
+// does not load them.
+TEST_F(KernelGroupsOfCycleCount, ComputeForTheLeanEngineLoadsItsKernels) {
+  DYNG_SKIP_IF_NO_CUDA();
+  DYNG_SKIP_WITHOUT_KERNEL_GROUPS();
+  DYNG_SKIP_UNLESS_FRESH_PROCESS();
+  const auto res = dyng::resources::cuda();
+  graph_t g = square(res);
+  dyng::cycle_count::result r = dyng::cycle_count::compute(res, g, with(dyng::engine::lean));
+  expect_loaded({"cycle_count", "cycle_count_lean"});
+  EXPECT_EQ(there_and_back(res, g, r), dyng::engine::lean);
+  expect_loaded({"cycle_count", "cycle_count_lean"});
+}
+
 TEST(KernelGroups, WarmUpLoadsEveryGroupAndKernel) {
   DYNG_SKIP_IF_NO_CUDA();
   const auto res = dyng::resources::cuda();
@@ -264,6 +349,7 @@ TEST(KernelGroups, RegisteredKernelsCarryTheirGroup) {
   DYNG_SKIP_WITHOUT_KERNEL_GROUPS();
   std::size_t outside_fill = 0;
   std::size_t sssp = 0;
+  std::size_t lean = 0;
   for (const auto& kernel : dyng::detail::registered_kernels()) {
     if (kernel.group == nullptr) {
       outside_fill += std::strstr(kernel.name, "fill_kernel") != nullptr ? 1 : 0;
@@ -275,7 +361,12 @@ TEST(KernelGroups, RegisteredKernelsCarryTheirGroup) {
       EXPECT_STREQ(kernel.group, "sssp");
       ++sssp;
     }
+    if (name.find("lean_length_4") != std::string::npos) {
+      EXPECT_STREQ(kernel.group, "cycle_count_lean") << name;
+      ++lean;
+    }
   }
   EXPECT_GE(outside_fill, 7u);  // the core's fill kernels (util/device_fill.cu) are in no group
   EXPECT_EQ(sssp, 3u);          // one per graph type
+  EXPECT_EQ(lean, 4u);  // the walks of the lean engine of cycle_count: two passes, two offset types
 }

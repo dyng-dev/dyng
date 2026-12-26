@@ -586,8 +586,13 @@ int run(const cli_config& config, const std::chrono::steady_clock::time_point st
   if (cuda) {
     // The context and every kernel this tool runs are loaded before any timed region (the
     // original's initialize_device() and occupancy queries; CUDA_MODULE_LOADING=EAGER):
-    // resources::warm_up() of cycle_count's kernel group only (ADR 0109 part B).
-    dyng::detail::warm_up_kernel_groups(res, {"cycle_count"});
+    // resources::warm_up() of cycle_count's kernel group only (ADR 0109 part B), and of its lean
+    // engine's if that is asked for.
+    if (config.cuda_engine == dyng::engine::lean) {
+      dyng::detail::warm_up_kernel_groups(res, {"cycle_count", "cycle_count_lean"});
+    } else {
+      dyng::detail::warm_up_kernel_groups(res, {"cycle_count"});
+    }
   }
   dyng::profiler_options popt;
   popt.cuda_events = cuda && config.report_timing;

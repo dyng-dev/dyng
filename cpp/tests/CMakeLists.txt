@@ -1079,11 +1079,11 @@ endfunction()
 # suite are built once and shared. CTests cycle_count.mutation.cuda.lean_<name>, labels
 # gpu;mutation;cycle_count, with the control copy lean_control, which must pass. The mutants leave
 # out the cases that take longest; the others must kill them, and the control copy runs them all.
-if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count)
+if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count_lean)
   get_property(_dyng_modules GLOBAL PROPERTY DYNG_MODULE_TARGETS)
-  set(_dyng_lean_objects "$<FILTER:$<TARGET_OBJECTS:dyng_cycle_count>,EXCLUDE,lean_engine>")
+  set(_dyng_lean_objects)
   foreach(_module IN LISTS _dyng_modules)
-    if(NOT _module STREQUAL "dyng_cycle_count")
+    if(NOT _module STREQUAL "dyng_cycle_count_lean")
       list(APPEND _dyng_lean_objects $<TARGET_OBJECTS:${_module}>)
     endif()
   endforeach()

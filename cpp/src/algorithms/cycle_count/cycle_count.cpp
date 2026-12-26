@@ -29,6 +29,7 @@
 #include "algorithms/cycle_count/work_queue.hpp"
 #include "core/budget_counters.hpp"
 #include "core/engine_checks.hpp"
+#include "core/kernel_groups.hpp"
 #include "core/resources_access.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
@@ -163,6 +164,16 @@ std::int64_t expect_device_length(const cycle_count::options& opt, std::int64_t 
                opt.max_length, " on a graph of ", vertices, " vertices needs ", length,
                ": use max_length <= ", cycle_count_max_device_length, " or a host backend");
   return length;
+}
+
+/// Load the kernels of the lean engine, a kernel group of their own (ADR 0109 part B), before its
+/// first work: compute() calls it for a result that asks for the engine, so that a later update()
+/// does not pay for the modules. A no-op once they are loaded and in builds without groups.
+void load_lean_kernels() {
+  static kernel_group* const group = kernel_groups::find("cycle_count_lean");
+  if (group != nullptr && !group->loaded()) {
+    kernel_groups::load({"cycle_count_lean"});
+  }
 }
 
 /// A failed update leaves the histogram inconsistent: every later use throws until it is
@@ -650,6 +661,7 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_cuda(
 template <typename vertex_t, typename edge_t, typename weight_t>
 void cycle_count_problem<vertex_t, edge_t, weight_t>::count_minus_lean(
     [[maybe_unused]] framework::context& ctx, [[maybe_unused]] const container_type& g) {
+  load_lean_kernels();
   lease_device_changes(ctx);
 #if DYNG_HAS_CUDA
   const resources& res = ctx.res();
@@ -761,6 +773,7 @@ void cycle_count_problem<vertex_t, edge_t, weight_t>::compute_fused(
 template <typename vertex_t, typename edge_t, typename weight_t>
 void cycle_count_problem<vertex_t, edge_t, weight_t>::compute_lean(framework::context& ctx,
                                                                    new_graph g, stats_type& stats) {
+  load_lean_kernels();
   compute_fused(ctx, g, stats);
 }
 

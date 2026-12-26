@@ -836,6 +836,7 @@ class cycle_count_problem final
   void compute_fused(framework::context& ctx, new_graph g, stats_type& stats);
 
   /// cycle_count.enact_lean (cuda): the same static counters (they keep nothing in the result).
+  /// Loads the kernels of the lean engine too, so that the first update() does not.
   void compute_lean(framework::context& ctx, new_graph g, stats_type& stats);
 
  private:

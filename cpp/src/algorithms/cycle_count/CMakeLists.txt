@@ -13,5 +13,12 @@ dyng_add_algorithm(
   CUDA_SOURCES
   static_cuda.cu
   cuda.cu
-  lean_engine.cu
 )
+
+# The lean engine is a kernel group of its own (ADR 0109 part B): a process that runs the fused engine
+# only, the default, loads none of its kernels.
+if(TARGET dyng_cycle_count AND DYNG_ENABLE_CUDA)
+  dyng_add_module(NAME cycle_count_lean KERNEL_GROUP cycle_count_lean CUDA_SOURCES
+                  "${CMAKE_CURRENT_SOURCE_DIR}/lean_engine.cu"
+  )
+endif()
