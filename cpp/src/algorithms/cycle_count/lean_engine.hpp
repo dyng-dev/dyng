@@ -8,7 +8,9 @@
  *
  * The engine counts the cycles through each changed edge s -> t by joining neighbour lists, one
  * kernel per length, instead of searching paths with one persistent kernel as engine::fused does.
- * It stores nothing between updates, and its scratch does not grow with the length bound. The
+ * It stores nothing between updates, and its scratch does not grow with the number of cycles or
+ * paths. Within an update it needs more scratch than engine::fused as soon as it scans the graph or
+ * makes in-rows; a bound of 5 adds the in-rows of the whole graph and the tables of half paths. The
  * counts are the same integers. An update calls, in this order:
  *
  *     begin  (on G_t)      clears the counts, plans the work and chooses the path
@@ -73,9 +75,10 @@ struct cycle_count_lean_knobs {
   /// The hits that the buffer of a new workspace holds; >= 1. If a scan finds more, the buffer
   /// grows and the scan is repeated. The buffer is pooled, so later updates find it large enough.
   std::uint64_t first_hits = 256U << 10;
-  /// The hits that one scan should keep at most (20 bytes each); >= 1. For more of them the sources
-  /// are served in groups, by one scan per pass and group (scan_per_pass). A single source is never
-  /// divided, so the buffer still grows for one with more hits.
+  /// The hits that one scan should keep at most (20 bytes each, 30 with the headroom of the three
+  /// arrays); >= 1. For more of them the sources are served in groups, by one scan per pass and group
+  /// (scan_per_pass). A single source is never divided, so the buffer still grows for one with more
+  /// hits.
   std::uint64_t max_hits = 64U << 20;
   std::uint32_t hub_entries = 1024;  ///< longer rows are scanned in pieces of this size; >= 1
   /// Pairs (change, first hop) that are expanded and kept in memory at a time; >= 1. Length 5 does

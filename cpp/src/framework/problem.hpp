@@ -73,7 +73,8 @@
  * the problem also needs a Tier A engine or a fused one. Without the hook engine::lean is refused
  * before the commit (not_supported_error). An aggregate_delta problem still gets its count(-) on
  * G_t and reads ctx.chosen_engine() == engine::lean there. There is no lean_available: a limit of
- * a lean engine is thrown by begin_update, before anything changes.
+ * a lean engine is thrown by begin_update, or by normalize if it depends on the batch, and in both
+ * cases before the commit, so nothing has changed.
  *
  * Lifecycle members, used by the participant adapter of framework/composition.hpp (no stage; they
  * are the "argument validation, version check, result bookkeeping" of the algorithm's .cpp file,

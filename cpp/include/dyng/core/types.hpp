@@ -104,8 +104,9 @@ enum class engine : std::uint8_t {
   automatic,  ///< the library chooses (fused when the device supports it)
   fused,      ///< hand-fused paper kernels (e.g. a persistent cooperative kernel)
   operators,  ///< the multi-kernel framework operators
-  lean,       ///< an engine that stores no derived rows (cycle_count has one on cuda; every other
-              ///< algorithm answers not_supported_error there; automatic never chooses it)
+  lean,       ///< an engine that stores no derived rows between updates; what it needs during an
+              ///< update is on the page of its algorithm. cycle_count has one on cuda; every other
+              ///< algorithm answers not_supported_error there; automatic never chooses it
 };
 
 /**

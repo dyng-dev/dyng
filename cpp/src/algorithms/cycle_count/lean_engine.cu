@@ -46,7 +46,8 @@
  *
  * **Memory.** 16 bytes per pair of one chunk, 8 bytes per change, and 4 bytes per edge if the graph
  * brings no marks. A scan adds 2 bits per vertex, 20 bytes per hit, 8 bytes per change and 8 bytes
- * per piece of a long row. A bound of 5 needs 32 bytes per pair of one chunk, 40 per change and 24
+ * per piece of a long row. An array that has to grow gets half as much again as headroom, so the
+ * three arrays of the hits take up to 30 bytes per hit. A bound of 5 needs 32 bytes per pair of one chunk, 40 per change and 24
  * more if the tables are divided, 4 bytes per edge and one offset per vertex for the in-rows, and 8
  * bytes per slot of the tables.
  *

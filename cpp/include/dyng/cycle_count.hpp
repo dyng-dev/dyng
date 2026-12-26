@@ -179,11 +179,14 @@ struct options {
   ///
   /// lean selects the lean engine for update(): it joins the neighbour lists of each changed edge
   /// instead of searching paths, and it keeps nothing in the result between updates. Its counts are
-  /// those of fused; automatic never chooses it. compute() runs the same static count with both. The
+  /// those of fused; automatic never chooses it. Which of the two is faster depends on the graph, the
+  /// bound and the batch, and lean never needs less scratch memory during an update
+  /// (docs/algorithms/cycle_count.md, Section 5). compute() runs the same static count with both. The
   /// lean engine counts cycles of up to 5 vertices: if the effective bound min(max_length, n) is
   /// larger, compute() and update() throw not_supported_error before anything changes, and update()
   /// uses the n after the batch, with every vertex that the batch names. So without a bound it takes
-  /// graphs of up to 5 vertices.
+  /// graphs of up to 5 vertices. As in the case of the limit of 64, compute() of a graph without
+  /// edges returns the zero histogram before the bound is checked.
   engine cuda_engine = engine::automatic;
   /// The scheduler of the static count on the cuda backend (ignored elsewhere). A tunable.
   cuda_scheduler scheduler = cuda_scheduler::work_queue;

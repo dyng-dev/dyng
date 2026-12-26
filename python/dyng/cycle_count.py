@@ -59,7 +59,9 @@ class Options:
         mode: ``"simple"``.
         cuda_engine: ``"automatic"``, ``"fused"`` or ``"lean"``; ignored by the host backends.
             ``"lean"`` updates by joining neighbour lists instead of searching paths, with the
-            same counts; ``"automatic"`` never chooses it. It counts cycles of up to 5 vertices: on
+            same counts; ``"automatic"`` never chooses it. Which of the two is faster depends on
+            the graph, the bound and the batch, and ``"lean"`` never needs less device memory
+            during an update. It counts cycles of up to 5 vertices: on
             cuda a larger effective bound (``max_length``, or the number of vertices if that is
             smaller or there is no bound) raises :class:`~dyng.NotSupportedError` before anything
             changes. ``"operators"`` raises it always (cycle_count has no operators engine).
