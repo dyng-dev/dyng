@@ -11,6 +11,10 @@
 time. What follows `--` is put before the executable. For executables whose tests take many minutes
 on one host core and little of the GPU (ci/gpu_local.sh holds the machine's shared lock meanwhile).
 
+`--join REGEX` (with `--by suite`) gives the suites that match no process of their own: their tests
+run in the process of the first other suite. For suites of host code under compute-sanitizer, which
+reports a process without a CUDA call as an error.
+
 The split must not lose a test: every process gets the exact names of its tests, and the run fails
 (exit 1) when a process fails or when the number of tests it reports as run is not the number it
 was given; a process that dies reports none. An executable that lists no test fails too.
@@ -42,10 +46,20 @@ def parse_list(text: str) -> dict[str, list[str]]:
     return suites
 
 
-def parts(suites: dict[str, list[str]], by: str) -> list[tuple[str, list[str]]]:
+def parts(
+    suites: dict[str, list[str]], by: str, join: str | None = None
+) -> list[tuple[str, list[str]]]:
     """The processes to start: (label, the full names of its tests)."""
     if by == "suite":
-        return list(suites.items())
+        joined = [suite for suite in suites if join and re.search(join, suite)]
+        own = [suite for suite in suites if suite not in joined]
+        if not joined or not own:
+            return list(suites.items())
+        first = [own[0], *joined]
+        return [
+            (" + ".join(first), [test for suite in first for test in suites[suite]]),
+            *((suite, suites[suite]) for suite in own[1:]),
+        ]
     return [(test, [test]) for tests in suites.values() for test in tests]
 
 
@@ -75,8 +89,11 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--by", choices=["suite", "test"], required=True)
     parser.add_argument("--jobs", type=int, default=4, help="processes at a time (default 4)")
     parser.add_argument("--filter", default="*", help="a gtest filter that selects the tests")
+    parser.add_argument("--join", metavar="REGEX", help="suites without a process of their own")
     parser.add_argument("--gtest-arg", action="append", default=[], help="passed to each process")
     args = parser.parse_args(argv)
+    if args.join is not None and args.by != "suite":
+        parser.error("--join needs --by suite")
 
     listing = subprocess.run(
         [args.exe, "--gtest_list_tests", f"--gtest_filter={args.filter}"],
@@ -84,7 +101,7 @@ def main(argv: list[str]) -> int:
         text=True,
         check=False,
     )
-    work = parts(parse_list(listing.stdout), args.by)
+    work = parts(parse_list(listing.stdout), args.by, args.join)
     if listing.returncode != 0 or not work:
         print(f"ci/split_gtest.py: {args.exe} lists no tests (exit {listing.returncode}): FAILED")
         return 1

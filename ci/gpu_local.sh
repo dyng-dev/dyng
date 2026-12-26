@@ -359,16 +359,20 @@ if ! skipped memcheck; then
       [ -n "${exe}" ] || continue
       echo "--- $(basename "${exe}")"
       # The slowest ones (14 to 122 min each as one process) run as one process per suite, or per
-      # test where the suites have few tests; ci/split_gtest.py counts them.
-      split=""
+      # test where the suites have few tests; ci/split_gtest.py counts them. The suites
+      # *KitGenerators test host code only: alone in a process they make no CUDA call, which
+      # compute-sanitizer reports as an error.
+      split=()
       case "$(basename "${exe}")" in
         dyng_label_propagation_conformance_cuda_tests | dyng_triad_count_conformance_cuda_tests | \
-          dyng_hypergraph_kit_cuda_tests) split=suite ;;
-        dyng_cbst_compact_large_tests | dyng_label_propagation_checker_cuda_tests) split=test ;;
+          dyng_hypergraph_kit_cuda_tests) split=(--by suite --join 'KitGenerators$') ;;
+        dyng_cbst_compact_large_tests | dyng_label_propagation_checker_cuda_tests)
+          split=(--by test)
+          ;;
       esac
-      if [ -n "${split}" ]; then
+      if [ "${#split[@]}" -gt 0 ]; then
         if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize python3 ci/split_gtest.py \
-          --by "${split}" --exe "${exe}" --filter='-CudaApiErrors.*' \
+          "${split[@]}" --exe "${exe}" --filter='-CudaApiErrors.*' \
           --gtest-arg=--gtest_brief=1 -- "${sanitizer}" --tool memcheck --leak-check full \
           --error-exitcode 1; then
           memcheck_ok=0
