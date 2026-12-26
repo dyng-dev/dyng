@@ -588,11 +588,11 @@ MB:
 
 The lean engine never held less than the fused engine. It holds the same where it walks, and most
 where it collects or tabulates much: 5.6 times as much on GitHub with a bound of 5 and 100,000
-changes. A batch of 1,000,000 changes on Pokec with a bound of 3, which scans, takes 1,130 MB
-against 278 MB (commit `65ed0fad`, as for the next table). The peak of all device memory that dynG
-had allocated during these updates was higher than the scratch memory by the same amount with both
-engines, on Pokec by 380 MB: 645 MB with the fused engine, 786 to 1,057 MB with the lean engine at a
-bound of 5.
+changes. A batch of 1,000,000 changes on Pokec takes 278 MB with the fused engine; with the lean
+engine, which scans, it takes 1,130 MB for a bound of 3 and 1,197 MB for a bound of 4. The peak of
+all device memory that dynG had allocated during an update was higher than the scratch memory by the
+same amount with both engines, on Pokec by about 380 MB: with a bound of 5 it was 645 MB for the
+fused engine and 786 to 1,057 MB for the lean engine.
 
 The parts of an update with a bound of 5. The same machine and clocks, commit `65ed0fad`, whose lean
 kernels have the same machine code; on sx-mathoverflow the batch deletes the oldest edges and
