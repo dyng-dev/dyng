@@ -276,29 +276,41 @@ For a changed edge s -> t, with N+(v) the out-neighbours and N-(v) the in-neighb
   s up in the row of the last vertex. Or it *scans* all edges of the graph once, collects N-(s) for
   the source s of every changed edge, and joins the out-rows with these lists. One scan before the
   commit serves both phases: it collects the in-neighbours in G_t for the deletions and those in
-  G_{t+1} for the insertions. The engine takes the cheaper way for each update by the rule of
-  Section 5; the choice never changes a count. If a scan finds more than 64 Mi in-neighbours, the
+  G_{t+1} for the insertions. The engine chooses for each update by the rule of Section 5, which is
+  an estimate and not always right; the choice never changes a count. If a scan finds more than 64 Mi in-neighbours, the
   work is divided: one scan per phase and group of sources, on the graph of that phase.
 - **Length 5.** With a bound of 5 each phase first makes the in-neighbour lists of its whole graph,
   as scratch memory. The half paths of the smaller side of a changed edge are counted in a hash table
   of their end points x, and the half paths of the other side look their x up in it. Lengths 3 and 4
   use the in-neighbour lists as well, so nothing is scanned for them.
-- **Nothing is kept.** The graph and the result hold nothing for this engine between two updates, and
+- **Nothing is kept in the graph or the result** for this engine between two updates, and
   `store_transposed` makes no difference. All scratch memory is leased from the workspace pool of
-  the resources handle. The engine can change from one update to the next (`set_options()`).
+  the resources handle, as with the fused engine, and the pool keeps it for the next update until
+  `resources::release_workspaces()`. The engine can change from one update to the next
+  (`set_options()`).
+- **Its kernels are loaded when they are needed.** They are a kernel group of their own
+  (`cycle_count_lean`), which a process loads when it computes a result for this engine, or at its
+  first update with it. `resources::warm_up()` loads it with the others.
 - **Limit.** The engine has one join per length, for lengths up to 5. The effective bound
   min(k, max(n, 2)), with n after the batch and with every vertex that the batch names, must not be
   larger (Section 6).
 
-Scratch memory of an update with the lean engine. It does not grow with the number of cycles or
+Scratch memory of an update. The lean engine never needs less than the fused engine: the first row
+is what both hold, the others come on top of it. None of them grows with the number of cycles or
 paths; a *pair* is a changed edge and one of its first hops:
 
 | Needed for | Memory |
 |---|---|
-| every update | 8 bytes per changed edge; 4 bytes per edge of the graph for the marks, if the graph brings none |
+| every update, with both engines | 8 bytes per changed edge. With set semantics (`cycle_enum_compatible`) also 4 bytes per edge for the marks of the deleted edges in G_t, 4 bytes per edge for the numbers of the inserted edges in G_{t+1}, which the commit writes, and 12 bytes per vertex for the commit (16 with 64-bit offsets). Without set semantics 4 bytes per edge for the marks |
 | bound 4 | 16 bytes per pair, for at most 4 Mi pairs at a time |
-| a scan | 2 bits per vertex, 20 bytes per in-neighbour that it collects, 8 bytes per changed edge, 1 byte per 64 edges of the graph (rows of more than 1,024 entries are scanned in pieces, and this is the room for the list of them), and what the sort needs |
+| a scan | 2 bits per vertex, 20 bytes per in-neighbour that it collects (room for 256 Ki of them, 5 MB, from the first scan on), 8 bytes per changed edge, 1 byte per 64 edges of the graph (rows of more than 1,024 entries are scanned in pieces, and this is the room for the list of them), and what the sort needs |
 | bound 5 | 32 bytes per pair, for about 4 Mi pairs at a time (the pairs of one change are not divided), 40 bytes per changed edge (64 if the tables are divided), 4 bytes per edge and one offset per vertex for the in-neighbour lists, 1 byte per 64 edges as for a scan, 8 bytes per slot of the hash tables, at most 16 Mi slots |
+
+An array that has to grow takes up to half as much again, so that the next update does not grow it
+once more: the in-neighbours of a scan then take up to 30 bytes each. On Pokec (Section 5) the first
+row is 265 MB, the whole scratch memory of the fused engine and of a lean update with a bound of 3
+that walks. With a bound of 5 and 10,000 changes the lean engine holds 567 MB: the in-neighbour lists
+take 140 MB of the difference and the hash tables 134 MB.
 
 ## 5. Complexity and performance notes
 
@@ -531,7 +543,10 @@ of the tables further above.
 - The lean engine (cuda, `cuda_engine = engine::lean`) counts cycles of at most 5 vertices: with a
   larger effective bound `compute()` and `update()` throw `not_supported_error`, which names the
   limit and the fused engine. Without a bound it therefore works only on graphs of at most 5
-  vertices.
+  vertices. As for the limit of 64, `compute()` on a graph without edges returns the zero histogram
+  before the bound is checked, and `update()` checks it on every batch.
+- The lean engine is not faster in every case, and it never needs less scratch memory than the fused
+  engine (Sections 4 and 5). `automatic` does not choose between the two: it means the fused engine.
 - On cuda the per-length sums on the device wrap at 2^64, as the original's do (only the host-side
   merge of an update's two phases throws `capacity_error`), and a normalized batch of 0x7f7f7f7f
   or more deletions or insertions exceeds the 32-bit change ids (`capacity_error`, nothing changed).

@@ -183,16 +183,21 @@ field. The problem fills everything else in `finalize`, `enact_fused` or `enact_
   costs 20 %.
 - **The lean engine.** `enact_lean(ctx, new, applied, stats)` and `compute_lean(ctx, new, stats)`
   have the shape of the Tier B hooks and the same split of the work with the framework. A lean
-  engine stores no derived rows: it trades time for memory, so `engine::automatic` never picks it
-  and a caller asks for it by name (`engine::lean`), which the problem returns from
-  `select_engine`. It gives the results of the other engines. An aggregate-delta problem still gets
-  its `count(-)` on G_t and reads `ctx.chosen_engine() == engine::lean` there. There is no
-  `lean_available`: `begin_update` throws for an input that the lean engine cannot take, or
-  `normalize` if that depends on the batch, before anything changes. cycle_count has a lean engine
-  on cuda (below). Every other algorithm refuses `engine::lean` on cuda itself, with a message that
-  names the algorithm (`detail::throw_no_lean_engine()`, `cpp/src/core/engine_checks.hpp`); the
-  framework's own refusal is behind it. The fake problems of the framework's tests have a lean
-  engine too (`cpp/tests/framework/fake_problems.hpp`).
+  engine stores no derived rows between updates. What it costs in time, and what scratch memory an
+  update takes, differs by algorithm and is on the algorithm's page (cycle_count's needs as much
+  scratch as the fused engine or more), so `engine::automatic` never picks it and a caller asks for
+  it by name (`engine::lean`), which the problem returns from `select_engine`. It gives the results
+  of the other engines. Its `.cu` files are a kernel group of their own, `<algo>_lean` (ADR 0109;
+  `cpp/src/algorithms/cycle_count/CMakeLists.txt`), so a process that never asks for the engine
+  does not load its kernels; the problem loads the group in `compute_lean` and before its first
+  work in an update. An aggregate-delta problem still gets its `count(-)` on G_t and reads
+  `ctx.chosen_engine() == engine::lean` there. There is no `lean_available`: `begin_update` throws
+  for an input that the lean engine cannot take, or `normalize` if that depends on the batch,
+  before anything changes. cycle_count has a lean engine on cuda (below). Every other algorithm
+  refuses `engine::lean` on cuda itself, with a message that names the algorithm
+  (`detail::throw_no_lean_engine()`, `cpp/src/core/engine_checks.hpp`); the framework's own refusal
+  is behind it. The fake problems of the framework's tests have a lean engine too
+  (`cpp/tests/framework/fake_problems.hpp`).
 
 The enactor chooses the engine once, in `before_commit`, before the batch is applied:
 `select_engine`, with `engine::automatic` resolved through `fused_available`. If the choice is an
@@ -511,15 +516,18 @@ of the library.
 
 The budgets of the two algorithms: no allocation once reserved; host synchronizations 0 on the
 host backends, 1 for sssp's fused engine on CUDA (the control block), 3 + iterations + epochs for
-sssp's operators engine on CUDA (the control block after Step 1, after the first split, after each
-near-far round and after the unpack; stated after the phase, when the counts are known) and 4 for
-cycle_count on CUDA (the staging
-of the change lists when the graph has no set semantics, the item counts of the delete phase on
-G_t and of the insert phase on G_{t+1}, and the histogram copy). Before the half before the commit
-was measured (M3 review), cycle_count's budget was 2 and covered the insert phase only. The
-tutorial algorithms (0.2) synchronize only in `exec.read()` on cuda: `dynamic_bfs`
-`invalidation_rounds + iterations + 3` (each invalidation pass, the seed, each loop round, two in
-finalize; stated after the phase), `triangle_delta` at most 2 (one per count).
+sssp's operators engine on CUDA (the control block after Step 1, after the first split, after
+each near-far round and after the unpack; stated after the phase, when the counts are known) and
+4 for the fused engine of cycle_count on CUDA (the staging of the change lists when the graph has
+no set semantics, the item counts of the delete phase on G_t and of the insert phase on G_{t+1},
+and the histogram copy). The lean engine of cycle_count has 2, 6, 8 and 6 for the bounds 2, 3, 4
+and 5 (`cycle_count_lean_host_syncs()` says for what), plus one for each scan that is repeated
+and what each further group of sources, chunk of pairs or part of a table takes; the run counts
+these and the budget is stated after the phase. Before the half before the commit was measured
+(M3 review), cycle_count's budget was 2 and covered the insert phase only. The tutorial
+algorithms (0.2) synchronize only in `exec.read()` on cuda: `dynamic_bfs` `invalidation_rounds +
+iterations + 3` (each invalidation pass, the seed, each loop round, two in finalize; stated after
+the phase), `triangle_delta` at most 2 (one per count).
 
 These are not counted: a user-installed memory resource, `std::vector` growth of the host engines
 (the conformance executables count host allocations too: `cpp/tests/conformance/

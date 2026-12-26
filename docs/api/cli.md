@@ -207,11 +207,11 @@ dyng cycle_count update  --graph G [options] [--output FILE]
 
 Options: `--max-length`, `--method`, `--mode`, `--cuda-engine`, `--scheduler`, `--work-items`
 (the fields of `dyng.cycle_count.Options`). `--cuda-engine lean` (new in 0.5) updates with the lean
-engine of the cuda backend, which needs a `--max-length` of at most 5. Set `--max-length` for
-large graphs: without a bound `compute` can take exponential time. `update` requires
-`--max-length` (a usage error, exit status 2, without it), as the original's `--task update`
-requires `--max-cycle-length`: the update enumerates the simple paths through the changed edges up
-to that length.
+engine of the cuda backend, which counts cycles of at most 5 vertices and so needs a `--max-length`
+of at most 5. Set `--max-length` for large graphs: without a bound `compute` can take exponential
+time. `update` requires `--max-length` (a usage error, exit status 2, without it), as the original's
+`--task update` requires `--max-cycle-length`: on the host backends and with the default engine on
+cuda the update enumerates the simple paths through the changed edges up to that length.
 
 The histogram is printed in CycleEnumeration-GPU's CSV (`# cycle_size, num_of_cycles`, one
 `len, count` line per non-zero length, `Total, N`), byte for byte as its `cycle-enum` prints it.

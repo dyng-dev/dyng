@@ -12,12 +12,16 @@ Before 0.1.0 anything may change.
 
 - `cycle_count` has a lean engine on the cuda backend (`cuda_engine = engine::lean`, Python
   `cuda_engine="lean"`, command line `--cuda-engine lean`). It updates the histogram by joining the
-  neighbour lists at the changed edges instead of searching paths, and gives the counts of the fused
-  engine. It keeps nothing in the graph or the result between updates; its scratch memory comes from
-  the workspace pool. It counts cycles of up to 5 vertices: with a larger effective bound, or without
-  a bound on a graph of more than 5 vertices, `compute()` and `update()` throw `not_supported_error`
-  (Python: `NotSupportedError`) before anything changes. `compute()` runs the same static count with
-  both engines, and `engine::automatic` still means the fused engine
+  neighbour lists at the changed edges instead of searching paths, and gives the counts of the
+  fused engine. Which of the two is faster depends on the graph, the bound and the batch: `lean`
+  gains most at a bound of 4 or 5 on graphs with many paths through the changed edges, and it is
+  slower for small batches on sparse graphs. It keeps nothing in the graph or the result between
+  updates, but its scratch memory during an update is that of the fused engine or more; it comes
+  from the workspace pool. Its kernels are a kernel group of their own, which only a call with this
+  option loads. It counts cycles of up to 5 vertices: with a larger effective bound, or without a
+  bound on a graph of more than 5 vertices, `compute()` and `update()` throw `not_supported_error`
+  (Python: `NotSupportedError`) before anything changes. `compute()` runs the same static count
+  with both engines, and `engine::automatic` still means the fused engine
   (docs/algorithms/cycle_count.md, Sections 4 to 6).
 - `dyng-compat-cycle-enum --cuda-engine automatic|fused|operators|lean`, which also prints the engine
   that ran in an update (`engine_used=` on standard error). `parity/compare.py cycle_count` takes
@@ -27,10 +31,10 @@ Before 0.1.0 anything may change.
 - `dyng::engine::lean`, a fourth value of `enum class engine`, and its name `"lean"`: Python's
   `cuda_engine="lean"` in the `Options` of `sssp`, `mosp`, `cycle_count`, `triad_count`,
   `label_propagation` and `hyper_sssp`, and `--cuda-engine lean` on the command line. It is the
-  name for an engine that stores no derived rows and trades time for memory; it gives the results
-  of the other engines. **Only `cycle_count` has one**: in the other algorithms `compute()` and
-  `update()` on the cuda backend throw `not_supported_error` (Python: `NotSupportedError`) before
-  anything changes, with a message that names the engines that exist, and so does
+  name for an engine that stores no derived rows between updates; it gives the results of the other
+  engines. **Only `cycle_count` has one**: in the other algorithms `compute()` and `update()` on
+  the cuda backend throw `not_supported_error` (Python: `NotSupportedError`) before anything
+  changes, with a message that names the engines that exist, and so does
   `mosp::result::from_arrays()`, which solves the combined graph. The host backends ignore the
   option, as before, and `engine::automatic` never chooses it. This changes a frozen declaration,
   `enum class engine`: the value is appended, so the other values, the defaults and every existing
