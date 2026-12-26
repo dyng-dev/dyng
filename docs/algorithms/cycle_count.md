@@ -277,12 +277,13 @@ For a changed edge s -> t, with N+(v) the out-neighbours and N-(v) the in-neighb
   the source s of every changed edge, and joins the out-rows with these lists. One scan before the
   commit serves both phases: it collects the in-neighbours in G_t for the deletions and those in
   G_{t+1} for the insertions. The engine chooses for each update by the rule of Section 5, which is
-  an estimate and not always right; the choice never changes a count. If a scan finds more than 64 Mi in-neighbours, the
-  work is divided: one scan per phase and group of sources, on the graph of that phase.
+  an estimate and not always right; the choice never changes a count. If a scan finds more than 64
+  Mi in-neighbours, the work is divided: one scan per phase and group of sources, on the graph of
+  that phase.
 - **Length 5.** With a bound of 5 each phase first makes the in-neighbour lists of its whole graph,
-  as scratch memory. The half paths of the smaller side of a changed edge are counted in a hash table
-  of their end points x, and the half paths of the other side look their x up in it. Lengths 3 and 4
-  use the in-neighbour lists as well, so nothing is scanned for them.
+  as scratch memory. The half paths of the smaller side of a changed edge are counted in a hash
+  table of their end points x, and the half paths of the other side look their x up in it. Lengths 3
+  and 4 use the in-neighbour lists as well, so nothing is scanned for them.
 - **Nothing is kept in the graph or the result** for this engine between two updates, and
   `store_transposed` makes no difference. All scratch memory is leased from the workspace pool of
   the resources handle, as with the fused engine, and the pool keeps it for the next update until
@@ -309,8 +310,8 @@ paths; a *pair* is a changed edge and one of its first hops:
 An array that has to grow takes up to half as much again, so that the next update does not grow it
 once more: the in-neighbours of a scan then take up to 30 bytes each. On Pokec (Section 5) the first
 row is 265 MB, the whole scratch memory of the fused engine and of a lean update with a bound of 3
-that walks. With a bound of 5 and 10,000 changes the lean engine holds 567 MB: the in-neighbour lists
-take 140 MB of the difference and the hash tables 134 MB.
+that walks. With a bound of 5 and 10,000 changes the lean engine holds 567 MB: the in-neighbour
+lists take 140 MB of the difference and the hash tables 134 MB.
 
 ## 5. Complexity and performance notes
 
@@ -487,37 +488,115 @@ a changed edge instead of three hops from one end.
 d+(t) for bound 3, and Σ d+(t) + Σ over a in N+(t) of d+(a) for bound 4, over the deleted and the
 inserted edges and with the degrees of G_t. It walks if W < m / 25 + 200,000 and scans otherwise. So
 small batches walk, and the cost of the scan does not grow with the batch. The two constants come
-from an earlier implementation and were kept. Over 55 batches on 8 graphs (the machine and the
-commit of the next table, medians of 10) an update with the rule took on average 5.7 % longer than
+from an earlier implementation and were kept. Over 55 batches on 8 graphs (the machine of the tables
+below, commit `65ed0fad`, medians of 10) an update with the rule took on average 5.7 % longer than
 one that is told the better way, and at worst 36 % longer (GitHub, bound 3, 30,000 changes: 2.71 ms
 instead of 1.99 ms). Adding up W alone takes about 1.3 %. Where the rule is wrong, it mostly scans
-although the walks would have been faster.
+although the walks would have been faster. The later readings below agree (53 batches: on average
+6.7 % longer, at worst 31 %). The wrong way can cost the whole advantage: on Twitch with a bound of
+4 and 10,000 changes, W is 1.7 million, the engine scans and takes 3.56 ms, the walks would take
+2.73 ms, and the fused engine takes 2.91 ms. No limit on W alone is right for every graph: on Twitch
+the walks still win at W = 17 million, on Pokec the scan wins at 3.2 million.
 
-*Measured times.* One `update()` on the graph of the social network Pokec (1.6 million vertices,
-30.6 million edges), which is resident on the GPU. Half of the changes delete random edges, the
-other half insert random edges that were held out of the graph. Host clock around the call, medians
-of 20 runs after a warm-up; the batch is undone after each run. NVIDIA RTX A5000 with driver
-590.48.01 at its default clocks, commit `65ed0fad`:
+*Which engine is faster?* The lean engine gains where many paths leave a changed edge, because the
+fused engine visits each of them. Where few do, both engines spend most of the time in Step 0 and
+the commit, which they share, and the lean engine has work on top: the sum W, a scan, or, with a
+bound of 5, two passes over the whole graph. The table gives the time of a whole `update()` with
+`fused` divided by the time with `lean`, for batches of 2 to 100,000 changes. **Below 1 the fused
+engine is faster.**
 
-| Bound | Changes | Cycles removed / added | `fused` (ms) | `lean` (ms) | Way taken | `lean`, walk (ms) | `lean`, scan (ms) | fused / lean |
-|---:|---:|---:|---:|---:|---|---:|---:|---:|
-| 3 | 10,000 | 15,844 / 15,744 | 3.16 | 3.02 | walk | 3.00 | 3.67 | 1.04 |
-| 3 | 100,000 | 154,915 / 157,463 | 8.91 | 7.25 | scan | 8.98 | 7.27 | 1.23 |
-| 4 | 100 | 3,065 / 2,608 | 15.28 | 1.71 | walk | 1.68 | 2.21 | 8.93 |
-| 4 | 1,000 | 31,601 / 26,820 | 23.70 | 2.36 | scan | 3.80 | 2.33 | 10.02 |
-| 4 | 10,000 | 324,673 / 337,770 | 55.49 | 4.71 | scan | 27.14 | 4.71 | 11.78 |
-| 4 | 100,000 | 3,287,807 / 3,480,032 | 376.72 | 17.20 | scan | 239.94 | 17.04 | 21.91 |
+| Bound | Graph | 2 | 10 | 100 | 1,000 | 10,000 | 100,000 |
+|---:|---|---:|---:|---:|---:|---:|---:|
+| 3 | Pokec | – | 0.98 | 0.97 | 0.97 | 1.05 | 1.24 |
+| 3 | web-Google | – | 0.95 | 0.93 | 0.92 | 0.96 | 0.90 |
+| 3 | GitHub | – | 1.00 | 0.95 | 0.91 | 1.02 | 0.78 |
+| 3 | Twitch | – | 1.02 | 0.98 | 0.98 | 0.98 | 0.83 |
+| 3 | DD | – | 0.97 | 0.85 | 0.86 | 0.90 | 0.87 |
+| 4 | Pokec | – | 1.44 | 8.93 | 10.06 | 11.88 | 22.03 |
+| 4 | web-Google | – | 1.16 | 1.74 | 2.15 | 1.61 | 2.37 |
+| 4 | GitHub | – | 1.28 | 1.60 | 1.39 | 1.59 | 1.48 |
+| 4 | Twitch | – | 1.02 | 0.98 | 0.99 | 0.82 | 1.23 |
+| 4 | DD | – | 0.86 | 0.75 | 0.76 | 0.71 | 0.88 |
+| 5 | Pokec | 1.32 | 2.83 | 35.05 | 67.41 | 97.38 | 134.10 |
+| 5 | web-Google | 0.21 | 0.90 | 1.83 | 2.48 | 3.65 | 10.18 |
+| 5 | GitHub | 0.53 | 1.24 | 2.64 | 4.19 | 9.67 | 7.88 |
+| 5 | Twitch | 0.32 | 0.38 | 0.45 | 0.53 | 1.03 | 4.73 |
+| 5 | DD | 0.42 | 0.49 | 0.53 | 0.62 | 0.74 | 1.23 |
 
-The update contains Step 0 and the commit, which are the same for both engines. With a bound of 3
-the two engines are close, because the paths of the fused engine have one hop beyond the changed
-edge there. With a bound of 4 they have two, and the lean engine is 9 to 22 times as fast on this
-graph.
+- **Bound 3:** the lean engine is mostly slower, by up to 28 % (GitHub, 100,000 changes: 4.78 ms
+  against 3.74 ms). The paths of the fused engine have one hop beyond the changed edge there, so
+  there is little to save. It was faster by more than 5 % in one case only, on Pokec with 100,000
+  changes.
+- **Bound 4:** it is up to 22 times as fast on Pokec, and 1.2 to 2.4 times on web-Google and GitHub.
+  On Twitch the two are within 2 % for small batches, and with 10,000 or more changes either can
+  win. On DD, where a change has the fewest paths, it is slower at every size, by up to 41 % (0.92
+  ms against 0.65 ms).
+- **Bound 5:** each update makes the in-neighbour lists of the whole graph twice, whatever the size
+  of the batch. So even 2 changes take 23.5 ms on Pokec, 6.8 ms on Twitch, 3.4 ms on web-Google, 2.6
+  ms on GitHub and 0.8 ms on DD, and the fused engine is up to 4.8 times as fast there (web-Google:
+  0.70 ms against 3.37 ms). The lean engine was the faster one from 2 changes on Pokec, 10 on
+  GitHub, 100 on web-Google, 10,000 on Twitch and 100,000 on DD. With so few changes the time of the
+  fused engine depends on which edges they are. For large batches the gain is the greatest of all
+  bounds.
 
-With a bound of 5 the in-neighbour lists of the whole graph are made twice per update, so their time
-does not shrink with the batch: with few changes on a large graph it is most of the update. The
-scratch memory is what the engine holds beside the graph (1 MB = 10^6 bytes). The same machine,
-clocks and commit; on sx-mathoverflow the batch deletes the oldest edges and inserts the newest. The
-two columns of parts are read in further runs that wait for the GPU at the end of each part:
+So keep the fused engine for a bound of 3, for small batches with a bound of 5, and where few paths
+leave a vertex, as on DD and Twitch. Take the lean engine for bounds 4 and 5 on graphs with vertices
+of high degree. If in doubt, time both on your own batches: `set_options()` changes the engine
+between two updates.
+
+*Conditions.* One `update()` on a graph that is resident on the GPU. Half of the changes delete
+random edges, the other half insert random edges that were held out of the graph; one batch per
+size. Host clock around the call, medians of 20 runs after a warm-up (5 where a run with `fused`
+takes more than 0.1 s, one where it takes more than 4 s); the batch is undone after each run. The
+numbers of removed and added cycles were equal in all cases. NVIDIA RTX A5000 with driver 590.48.01
+at its default clocks, commit `c7460701`. DD, GitHub and Twitch are collections of many small
+graphs, read as one graph each.
+
+The graph of the social network Pokec (1.6 million vertices, 30.6 million edges) in detail. The
+scratch memory is what the engine holds beside the graph (129 MB) after the update, in the workspace
+pool, until `resources::release_workspaces()` (1 MB = 10^6 bytes):
+
+| Bound | Changes | Cycles removed / added | `fused` (ms) | `lean` (ms) | Way taken | `lean`, walk (ms) | `lean`, scan (ms) | Scratch, `fused` (MB) | Scratch, `lean` (MB) |
+|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| 3 | 10 | 12 / 9 | 1.45 | 1.48 | walk | 1.44 | 2.01 | 265 | 265 |
+| 3 | 100 | 161 / 152 | 1.45 | 1.50 | walk | 1.49 | 2.10 | 265 | 265 |
+| 3 | 1,000 | 1,553 / 1,437 | 1.51 | 1.55 | walk | 1.55 | 2.17 | 265 | 265 |
+| 3 | 10,000 | 15,844 / 15,744 | 3.15 | 3.00 | walk | 3.00 | 3.64 | 265 | 265 |
+| 3 | 100,000 | 154,915 / 157,463 | 8.89 | 7.19 | scan | 8.96 | 7.24 | 266 | 410 |
+| 4 | 10 | 290 / 168 | 2.25 | 1.56 | walk | 1.53 | 2.09 | 265 | 265 |
+| 4 | 100 | 3,065 / 2,608 | 15.15 | 1.70 | walk | 1.67 | 2.19 | 265 | 265 |
+| 4 | 1,000 | 31,601 / 26,820 | 23.61 | 2.35 | scan | 3.79 | 2.31 | 265 | 272 |
+| 4 | 10,000 | 324,673 / 337,770 | 55.34 | 4.66 | scan | 27.05 | 4.66 | 265 | 290 |
+| 4 | 100,000 | 3,287,807 / 3,480,032 | 377 | 17.13 | scan | 239 | 17.02 | 266 | 478 |
+| 5 | 2 | 7,445 / 15 | 31.12 | 23.53 | in-rows | – | – | 265 | 405 |
+| 5 | 10 | 8,683 / 4,226 | 66.82 | 23.62 | in-rows | – | – | 265 | 406 |
+| 5 | 100 | 79,307 / 67,297 | 832 | 23.74 | in-rows | – | – | 265 | 407 |
+| 5 | 1,000 | 1,048,847 / 847,268 | 1,665 | 24.70 | in-rows | – | – | 265 | 427 |
+| 5 | 10,000 | 10,728,852 / 10,934,420 | 4,009 | 41.17 | in-rows | – | – | 265 | 567 |
+| 5 | 100,000 | 106,426,186 / 109,487,355 | 25,662 | 191 | in-rows | – | – | 266 | 677 |
+
+The update contains Step 0 and the commit. The scratch memory on every graph, `fused` / `lean` in MB:
+
+| Graph | Graph itself (MB) | Bound 3, 100,000 changes | Bound 4, 100,000 changes | Bound 5, 10 changes | Bound 5, 100,000 changes |
+|---|---:|---:|---:|---:|---:|
+| Pokec | 129 | 266 / 410 | 266 / 478 | 265 / 406 | 266 / 677 |
+| web-Google | 24 | 53 / 87 | 53 / 100 | 51 / 79 | 53 / 210 |
+| GitHub | 30 | 67 / 136 | 67 / 187 | 65 / 99 | 67 / 373 |
+| Twitch | 103 | 223 / 267 | 223 / 284 | 221 / 338 | 223 / 532 |
+| DD | 8 | 19 / 36 | 19 / 43 | 18 / 27 | 19 / 81 |
+
+The lean engine never held less than the fused engine. It holds the same where it walks, and most
+where it collects or tabulates much: 5.6 times as much on GitHub with a bound of 5 and 100,000
+changes. A batch of 1,000,000 changes on Pokec with a bound of 3, which scans, takes 1,130 MB
+against 278 MB (commit `65ed0fad`, as for the next table). The peak of all device memory that dynG
+had allocated during these updates was higher than the scratch memory by the same amount with both
+engines, on Pokec by 380 MB: 645 MB with the fused engine, 786 to 1,057 MB with the lean engine at a
+bound of 5.
+
+The parts of an update with a bound of 5. The same machine and clocks, commit `65ed0fad`, whose lean
+kernels have the same machine code; on sx-mathoverflow the batch deletes the oldest edges and
+inserts the newest. The two columns of parts are read in further runs that wait for the GPU at the
+end of each part:
 
 | Graph | Edges | Changes | In-neighbour lists (ms) | Counting (ms) | Update (ms) | Scratch memory (MB) | Graph (MB) |
 |---|---:|---:|---:|---:|---:|---:|---:|

@@ -185,23 +185,24 @@ avoid.
 
 ## Amendment of 2026-12-25: what the first lean engine showed
 
-`cycle_count` has the first lean engine (cuda, cycles of up to 5 vertices). Two sentences above do not
-fit it as they stand, and one rule was missing.
+`cycle_count` has the first lean engine (cuda, cycles of up to 5 vertices). Two sentences above do
+not fit it as they stand, and one rule was missing.
 
 1. **"Trades time for memory" (item 1) is not part of what the name promises.** The property is that
    an engine stores no derived rows *between* updates. During an update the lean engine of
    `cycle_count` collects in-neighbours, and at a bound of 5 it makes the in-rows of the whole graph
-   as scratch. So its scratch memory is that of the fused engine or more, never less, and it is often
-   faster and sometimes slower (`docs/algorithms/cycle_count.md`, Sections 4 and 5). `automatic` still never picks a lean engine: which
-   of the two costs less, in time or in memory, is a question per algorithm, bound and batch, and its
-   page answers it. The texts that carried the sentence (the changelog, the update model, the
-   framework page) now say this.
-2. **A limit can depend on the batch (item 3).** `cycle_count` learns the length that it has to count
-   from the vertices that the batch names, so it refuses in `normalize` and not in `begin_update`.
-   That is before the commit too, and the graph and every result stay as they were.
-3. **A lean engine is a kernel group of its own**, `<algo>_lean` (ADR 0109 part B, which has one group
-   per algorithm). A group is loaded as a whole when a process first uses one of its kernels. With the
-   lean kernels in the group of `cycle_count`, every process that counts cycles on cuda loaded 159
-   kernels instead of 70, also with the fused engine, which took about 3.5 ms more, once per process.
-   Now a process loads them when it computes a result for the lean engine, or at its first lean
-   update. The test `KernelGroupsOfCycleCount.OnlyAnUpdateWithTheLeanEngineLoadsItsKernels` checks it.
+   as scratch. So its scratch memory is that of the fused engine or more, never less, and it is
+   often faster and sometimes slower (`docs/algorithms/cycle_count.md`, Sections 4 and 5).
+   `automatic` still never picks a lean engine: which of the two costs less, in time or in memory,
+   is a question per algorithm, bound and batch, and its page answers it. The texts that carried the
+   sentence (the changelog, the update model, the framework page) now say this.
+2. **A limit can depend on the batch (item 3).** `cycle_count` learns the length that it has to
+   count from the vertices that the batch names, so it refuses in `normalize` and not in
+   `begin_update`. That is before the commit too, and the graph and every result stay as they were.
+3. **A lean engine is a kernel group of its own**, `<algo>_lean` (ADR 0109 part B, which has one
+   group per algorithm). A group is loaded as a whole when a process first uses one of its kernels.
+   With the lean kernels in the group of `cycle_count`, every process that counts cycles on cuda
+   loaded 159 kernels instead of 70, also with the fused engine, which took about 3.5 ms more, once
+   per process. Now a process loads them when it computes a result for the lean engine, or at its
+   first lean update. The test
+   `KernelGroupsOfCycleCount.OnlyAnUpdateWithTheLeanEngineLoadsItsKernels` checks it.
