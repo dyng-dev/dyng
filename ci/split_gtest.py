@@ -37,12 +37,14 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import IO, NamedTuple
 
 RAN = re.compile(r"^\[==========\] (\d+) tests? from \d+ test suites? ran\.", re.MULTILINE)
 SKIPPED = re.compile(r"^\[  SKIPPED \] (\d+) tests?[.,]", re.MULTILINE)
 NAME = r"[^\s:*?-]+"  # the other characters separate names in a filter or are its wildcards
 GRACE_S = 10.0  # from SIGTERM to SIGKILL for the processes of a run that is stopped
+GONE_S = 10.0  # the longest wait for the end of what SIGKILL was sent to
 STOP = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
 
 
@@ -116,6 +118,29 @@ def end_group(leader: int, kind: signal.Signals) -> bool:
     return True
 
 
+def groups_at_work() -> set[int]:
+    """The process groups with a process that has not ended; a zombie has."""
+    groups = set()
+    for path in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            state, _, group = path.read_text(errors="replace").rsplit(")", 1)[1].split()[:3]
+        except OSError:  # it ended meanwhile
+            continue
+        if state not in "ZX":
+            groups.add(int(group))
+    return groups
+
+
+def kill_groups(leaders: list[int]) -> set[int]:
+    """Send SIGKILL to the process groups and wait until their processes have ended: until then they
+    use the GPU and hold the lock. Returns the groups that had a process left."""
+    left = {leader for leader in leaders if end_group(leader, signal.SIGKILL)}
+    until = time.monotonic() + GONE_S
+    while left and time.monotonic() < until and left & groups_at_work():
+        time.sleep(0.05)
+    return left
+
+
 def stop(running: list[Process]) -> None:
     """End the processes and what they started, first with SIGTERM, after GRACE_S with SIGKILL."""
     until = time.monotonic() + GRACE_S
@@ -123,8 +148,8 @@ def stop(running: list[Process]) -> None:
         end_group(process.popen.pid, signal.SIGTERM)
     while time.monotonic() < until and any(p.popen.poll() is None for p in running):
         time.sleep(0.05)
+    kill_groups([process.popen.pid for process in running])
     for process in running:
-        end_group(process.popen.pid, signal.SIGKILL)
         process.popen.wait()
 
 
@@ -143,7 +168,7 @@ def run(
 
     def report(index: int) -> None:
         process = running.pop(index)
-        left = end_group(process.popen.pid, signal.SIGKILL)
+        left = kill_groups([process.popen.pid])
         with process.output as file:
             file.seek(0)
             output = file.read().decode(errors="replace")
