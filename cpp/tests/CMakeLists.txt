@@ -61,7 +61,7 @@ if(DYNG_ENABLE_CUDA)
   dyng_add_test(
     NAME dyng_graph_cuda_tests
     SOURCES graph/slotted_cuda_test.cpp graph/slack_cuda_test.cpp graph/stream_order_cuda_test.cpp
-            hypergraph/stream_probe_kernels.cu
+            graph/graph_threads_test.cpp hypergraph/stream_probe_kernels.cu
     LABELS gpu graph
     TEST_PREFIX cuda.
   )

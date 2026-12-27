@@ -5,6 +5,7 @@
  * @brief graph<V,E,W> member functions and their explicit instantiations.
  */
 #include "core/budget_counters.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/resources_access.hpp"
 #include "core/staging.hpp"
 #include "graph/apply_common.hpp"
@@ -182,6 +183,7 @@ graph<vertex_t, edge_t, weight_t> graph<vertex_t, edge_t, weight_t>::with_capaci
     const resources& res, vertex_t vertex_capacity, array_view<const edge_t> row_capacity,
     const graph_properties& props) try {
   detail::expect_slotted_properties(props);
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   scoped_stage stage(res, "graph.build");
   auto impl = std::make_unique<impl_type>();
   impl->props = props;
@@ -211,6 +213,7 @@ graph<vertex_t, edge_t, weight_t> graph<vertex_t, edge_t, weight_t>::with_capaci
                                    props.num_weights, *d);
       } else {
         detail::build_device_slotted(res, impl->host_storage().row_ptr, props.num_weights, *d);
+        res.synchronize();  // the end of the call (@sync); slack rows have waited already
       }
       impl->adopt_slotted_device(std::move(d));
     }
@@ -248,8 +251,10 @@ void graph<vertex_t, edge_t, weight_t>::reserve(const resources& res, edge_t edg
     if constexpr (detail::device_slotted_supported_v<vertex_t>) {
       if (state.slotted_on_device(res)) {
         const detail::container_scope container;
+        const detail::drain_on_exception drain(res);
         detail::reserve_device_slotted(res, state.slotted_device(res),
                                        static_cast<std::int64_t>(edge_capacity));
+        res.synchronize();  // the end of the call (@sync)
       }
     }
     return;
@@ -339,6 +344,7 @@ DYNG_TRANSLATE_ALLOCATION_FAILURE("graph::view (the in-edges of ", num_edges(), 
 template <typename vertex_t, typename edge_t, typename weight_t>
 apply_summary graph<vertex_t, edge_t, weight_t>::apply(
     const resources& res, const edge_batch_view<vertex_t, weight_t>& batch) {
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   // Applied on the host on every backend in this release: device arrays are copied once.
   const detail::host_batch<vertex_t, weight_t> staged(res, batch, "graph::apply");
   apply_summary summary = detail::graph_access::apply(
