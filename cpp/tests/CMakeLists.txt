@@ -30,6 +30,15 @@ dyng_add_test(
 if(DYNG_ENABLE_OPENMP)
   target_link_libraries(dyng_core_tests PRIVATE OpenMP::OpenMP_CXX)
 endif()
+if(BUILD_SHARED_LIBS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_NM)
+  # A new engine must not move the code of the others within a cache line (core/code_start.cpp).
+  add_test(
+    NAME code_start
+    COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM} "-DLIBRARY=$<TARGET_FILE:dyng>" -P
+            "${CMAKE_CURRENT_SOURCE_DIR}/core/check_code_start.cmake"
+  )
+  set_tests_properties(code_start PROPERTIES LABELS "cpu;core")
+endif()
 
 # Graph and I/O tests read fixtures from cpp/tests/data and use private headers of cpp/src.
 set(DYNG_TEST_DATA_DIR "${CMAKE_CURRENT_SOURCE_DIR}/data")

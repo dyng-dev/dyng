@@ -58,6 +58,10 @@ Before 0.1.0 anything may change.
   algorithms and `label_propagation` did not check the value, which fell through to the operators
   engine. `label_propagation::compute()` still does not check it: it runs the same kernel for every
   engine.
+- The ordinary code of the shared library starts on a 64-byte boundary, whatever the linker puts in
+  front of it (`cpp/src/core/code_start.cpp`, linked first; the test `code_start`), so a new engine
+  no longer moves the unchanged code of the others within a cache line. Internal; no other object
+  file changes (ADR 0122, amendment).
 - `VERSION` is 0.5.0.dev0, the development version after the 0.4.0 release.
 - The documented `find_package(dyng 0.5 REQUIRED)` (README.md, docs/getting_started/install.md and
   the tutorial's Op consumer `ci/consumer/op.CMakeLists.txt`) follows the development version,

@@ -186,7 +186,7 @@ avoid.
 ## Amendment of 2026-12-25: what the first lean engine showed
 
 `cycle_count` has the first lean engine (cuda, cycles of up to 5 vertices). Two sentences above do
-not fit it as they stand, and one rule was missing.
+not fit it as they stand, and two rules were missing.
 
 1. **"Trades time for memory" (item 1) is not part of what the name promises.** The property is that
    an engine stores no derived rows *between* updates. During an update the lean engine of
@@ -206,3 +206,12 @@ not fit it as they stand, and one rule was missing.
    per process. Now a process loads them when it computes a result for the lean engine, or at its
    first lean update. The test
    `KernelGroupsOfCycleCount.OnlyAnUpdateWithTheLeanEngineLoadsItsKernels` checks it.
+4. **A new engine does not move the code of the others within a cache line.** The linker puts the
+   cold code and the start-up code of all objects in front of the ordinary code of the library. So
+   the objects of the lean engine moved the unchanged code of the graph reader, the graph and the
+   other algorithms by 32 bytes modulo 64, and the reader took 7 to 8 % more micro-operations from
+   the slow decoder. The object `cpp/src/core/code_start.cpp` is linked first and puts the start of
+   the ordinary code on a 64-byte boundary, where it was by chance before; the reader then takes as
+   many as before. This is not one of the alignment flags that the roadmap defers: every other
+   object file is the same with and without it. Code behind an object that changes its size still
+   moves. The test `code_start` looks at the library.

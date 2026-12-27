@@ -126,9 +126,11 @@ function(dyng_add_module)
   endif()
 endfunction()
 
+# code_start.cpp is the first object of the link: libdyng's ordinary code starts on a cache line.
 dyng_add_module(
   NAME core
   SOURCES
+    src/core/code_start.cpp
     src/core/backend.cpp
     src/core/budget_counters.cpp
     src/core/citation.cpp
