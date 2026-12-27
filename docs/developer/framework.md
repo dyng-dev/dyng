@@ -41,6 +41,8 @@ batch. `translate` is on the card but has no hook yet: no algorithm uses it (mos
 | `framework/conformance.hpp` | the compile-time checks (`static_assert`s with plain-English messages) |
 | `framework/composition.hpp` | `requested_batch`, `applied_batch` (and the hypergraph's `hyper_requested_batch`, `hyper_applied_batch`), `problem_participant<problem_t>`, `make_participant`, `update_one`, `expect_current_result`, `stamp_result` |
 | `framework/composition.cpp` | `run_update()`: Step 0 of set semantics once, every before-commit half, one commit, every after-commit half |
+| `framework/parts.hpp`, `parts.cpp` | `part_group`, `part_array`: the parts of a run on several GPUs, their streams, memory pools, counters and reports (ADR 0131; see [Parts](#parts)) |
+| `framework/part_access.cuh` | `remote_view`, `ghost_view`: how the kernels of a part reach what other parts own, checked or as a plain access |
 | `framework/workspace.hpp`, `scratch_buffer.hpp` | the workspace pool of a `resources` handle (ADR 0015) |
 | `core/budget_counters.hpp` | the per-thread allocation and host-synchronization counters behind I9 |
 | `operators/execution.hpp` | `DYNG_HD`, the atomics of functors, the host executors `sequential_exec` and `openmp_exec` (0.2; see [Writing hooks with operators](#writing-hooks-with-operators)) |
@@ -303,6 +305,97 @@ and must fail, the CTests `row_access.static_assert.*` ask questions that must n
 `cpp/tests/util/row_access_model.hpp`. `cpp/tests/util/row_access_probe.cu` holds pairs of kernels
 that do the same work through the accessor and by hand; their machine code shows that the accessor
 costs nothing.
+
+## Parts
+
+A *part* is what one GPU does in a run on several GPUs. It owns a piece of the data, runs its own
+kernels, and learns what other parts know only through arrays that say so.
+`cpp/src/framework/parts.hpp` gives the parts of a run their streams and memory, and
+`part_access.cuh` the views between them (ADR 0131). Several parts may share one card, so the code
+can be written and tested on a machine with one GPU. The results and the counters are then right,
+and the time means nothing.
+
+**No algorithm runs on parts yet, and no public call reaches them.** The one user is a small BFS
+over a split graph in the tests (`cpp/tests/framework/split_bfs.hpp`).
+
+```cpp
+using namespace dyng::detail::framework;
+part_group parts(resources::cuda(0), {0, 1}, {part_poison::pattern, /*checked=*/true});
+auto words = parts.make_array<std::uint64_t>("words", part_access::own, sizes);
+auto inbox = parts.make_array<entry>("inbox", part_access::peers_write, capacities);
+for (int p = 0; p < parts.num_parts(); ++p) {
+  // Start the kernel of part p on parts.res(p).stream(), with parts.blocks(p) blocks of 1,024 threads,
+  // words.own(p), inbox.view<true>(p, other) for every other part, and parts.report(p).
+}
+for (const part_violation& v : parts.violations()) { ... }  // waits for all parts
+```
+
+| Piece | What it is |
+|---|---|
+| `part_group(base, devices, options)` | one part per entry of `devices`; equal entries share a card. It refuses, before it allocates anything: no part or more than eight, a device that does not exist, a card without cooperative launch or memory pools or with more parts than multiprocessors, and two cards without peer access |
+| `res(part)` | resources with the part's own stream. What they allocate is private: other cards cannot reach it |
+| `blocks(part)` | the multiprocessors of the part's card over the parts on that card. Kernels that wait for each other must not have more blocks, or one of them never starts |
+| `make_array(name, access, sizes)` | an array with a piece in the memory of every part. `access` says what the *other* parts may do with a piece: nothing (`own`), load (`peers_read`) or store (`peers_write`) |
+| `part_array::own(p)`, `view<checked>(reader, owner)`, `ghost<checked>(p)` | a piece for its own part; the piece of `owner` for the kernels of `reader`; a piece that holds copies of values that others own |
+| `report(part)`, `counters()`, `violations()` | what the kernels of a part count (exchanges, entries read, bytes for each part) and the accesses that a checked view refused |
+| `held_bytes(device)`, `trim_memory()` | what the pools of the group hold on a card, and giving back what is unused |
+| `poison_scratch()` | between two updates of a run with poison: the workspaces of the parts become new memory, which is filled again |
+
+**Rules for an engine:**
+
+- It reaches the memory of another part only through a `remote_view`, and its copies of values of
+  others through a `ghost_view`. It takes `checked` as a template parameter of its kernels and
+  starts the instance that `options().checked` names. There is no build option for the checks. The
+  unchecked view is a pointer and the plain access: `cpp/tests/framework/part_access_probe.cu` holds
+  pairs of kernels, through the view and by hand, whose machine code is compared.
+- An entry has no padding, because the poison test looks at its bytes. The compiler can tell for
+  integers. A struct with a floating-point member says it itself: specialize
+  `entry_without_padding` for it, and assert its size.
+- **The word that a part waits for** is read with `load_now()` and written with `store_now()`. `load()`
+  and `store()` are plain accesses, and the compiler may take a plain load out of a loop: the kernel
+  then never sees the change. Neither of the two orders the entries around it. That takes a fence for
+  the whole system (`cuda::thread_scope_system`) between the entries and the word, on both sides.
+- Every loop that waits for another part has a time limit and ends with an error on all parts. **The
+  limit is not `clock64() - start`.** An illegal memory access of any process can set the clock of the
+  card whose kernel made it back to 0, for the kernels of all processes, and the difference is then
+  negative for minutes. Add up the forward steps of the clock, as `cycle_count` in
+  `cpp/tests/support/cycle_count.hpp` does.
+- What comes from another part is checked before it is used: an id against the number of vertices and
+  its owner, a count against the capacity of the inbox. A wrong one stops all parts.
+- **An update that has begun and not ended well leaves the engine without a valid state**, also after an
+  `out_of_memory_error`. Mark that before the first allocation, or the next call takes the new edges
+  for done and returns a wrong result.
+- **Count once per thread at the end of the kernel**, or at most once per warp and round. Every call of
+  a `part_report` is an atomic on one address, in a release too, and one per thread and round costs
+  far more than the round's barrier.
+- **Make arrays when a graph is built or grows, not in an update**, and never while a kernel runs that
+  waits for another part. An array that others may use waits when it is made for the parts that get a
+  piece, and when it ends for all parts, because the stream of its owner does not know whether a
+  kernel of another part still reads it. Scratch is `own` or a buffer of `res(part)`; neither waits.
+- A pool keeps what is freed, and none uses the memory of another one. A card holds the sum of the
+  peaks of its pools: one per part on it, and the shared one. When the card has no memory left, the
+  group gives back what is unused and tries once more.
+- An array ends before its group.
+- One host thread uses a group at a time.
+
+**What the checks find, and what they do not.** The checked view finds an access that was not
+declared or is out of range. The poison finds a value that nobody sent, in new memory: the checked
+view knows the pattern in entries of 4 bytes and more, where it is a reserved value, and for smaller
+ones the comparison of the two poisons remains. **Between two parts on one card nothing finds a raw
+pointer into the private memory of the other:** they share an address space, and the pointer reads the
+right value once its owner wrote it. If they lie on different cards the kernel ends with
+`cudaErrorIllegalAddress`. **Nothing finds a raw access to a shared array against its declaration,** on
+no number of cards: the shared memory is open for loads and for stores. No check of an access finds a
+copy that was right once and missed a later change; only a wrong result shows it. Conformance checks
+C13 to C15 put this together ({doc}`conformance`, "Checks of code on several parts").
+
+**On two cards.** `ctest -L parts` runs everything that the visible cards allow. `ci/two_gpu.sh`
+runs the tests with the labels `gpu` and `parts` with two cards and accepts no skipped test; it is
+the step `two-gpu` of `ci/gpu_local.sh`:
+
+```bash
+flock -s "$DYNG_SCRATCH/perf.lock" ci/two_gpu.sh build/dev-cuda 1
+```
 
 ## Writing hooks with operators
 
@@ -629,6 +722,11 @@ checks the transaction, `dyng::update()` over hypergraphs (one Step 0 and one co
 duplicates, the strong guarantee before the commit, poisoning after it, stale results, the line
 graph prepared for its readers) and the Debug check of I1 on the hypergraph, and the kit runs the
 fakes through C0-C12 on every backend (`dyng_hypergraph_kit_tests`).
+
+`parts_test.cpp` and `parts_cuda_test.cu` check the parts on the host and on cards, with 1, 2, 4 and
+8 of them. `split_bfs_test.cpp` compares the BFS of the tests on parts with `dynamic_bfs` on one
+device and with a BFS of its own. `parts_private_memory.cu` is a program that must end in an illegal
+access, on two cards. All have the label `parts`.
 
 The algorithms themselves are checked by the conformance kit (C0-C12,
 {doc}`conformance`), for every registered algorithm, backend and container type.

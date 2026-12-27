@@ -205,7 +205,10 @@ PLAN 10.3 steps 1-3 (`docs/developer/release.md`) end in `benchmarks/results/<ve
    steps of label_propagation, `slack_csr` and hyper_sssp passed too, in **one** run of
    `ci/gpu_local.sh --preset parity-cuda` (label_propagation's step is `partial` on `dev-cuda` by
    design; two summaries are never merged), and `parity/mutate.py run` covers the suites
-   `label_propagation` and `hyper_sssp` (with the `slack_csr` container's mutations). The `mutation-goldens` record itself is
+   `label_propagation` and `hyper_sssp` (with the `slack_csr` container's mutations). From 0.5 it also
+   needs the step `two-gpu (parts on both cards, broken exchanges)` passed (ADR 0131), so the run needs a
+   machine with two GPUs that reach each other's memory; on any other the step is recorded as skipped,
+   and a skipped step does not certify. The `mutation-goldens` record itself is
    read: every mutation of `parity/mutate.py list` must be in it and detected, the control
    passed, its commit must have the release's library sources and every replay a golden
    manifest of `goldens.toml`. For example

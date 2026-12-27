@@ -186,8 +186,8 @@ with no change to the library.
 ## 0.5.0: multi-GPU support (in design)
 
 The main item is **multi-GPU support**, by the author's decision of 2026-12-21 (GOVERNANCE.md,
-approvals log). It is **in design**: nothing of it is implemented yet. 0.4.0, like every release
-before it, uses one GPU.
+approvals log). It is **in design**. Only the internal base and its checks exist (ADR 0131): no
+algorithm runs on more than one GPU. 0.4.0, like every release before it, uses one GPU.
 
 - The planned scope: the existing algorithms (`sssp`, `mosp`, `cycle_count`, `triad_count`,
   `label_propagation`, `hyper_sssp`), on the GPUs of one machine. The decision does not set this
