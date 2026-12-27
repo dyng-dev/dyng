@@ -1942,7 +1942,10 @@ if(DYNG_ENABLE_CUDA)
   add_library(
     dyng_thread_end_plugin MODULE cuda/thread_end_plugin.cpp hypergraph/stream_probe_kernels.cu
   )
-  target_link_libraries(dyng_thread_end_plugin PRIVATE dyng::dyng ${DYNG_CUDART_TARGET})
+  target_link_libraries(
+    dyng_thread_end_plugin PRIVATE dyng::dyng dyng_test_support ${DYNG_CUDART_TARGET}
+  )
+  target_include_directories(dyng_thread_end_plugin PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   target_compile_features(dyng_thread_end_plugin PRIVATE cxx_std_17)
   dyng_set_warnings(dyng_thread_end_plugin)
   dyng_set_cuda_options(dyng_thread_end_plugin)
