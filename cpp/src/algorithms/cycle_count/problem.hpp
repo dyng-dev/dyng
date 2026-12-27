@@ -56,8 +56,9 @@
  * and cycle_count.lean_count inside. If it scans the graph for the in-neighbours of the changed
  * sources, it does so once, in count(-), for both passes; at a bound of 5 each pass makes the
  * in-rows of its graph as scratch instead. compute_lean runs the static counters, which store
- * nothing in the result. The engine counts lengths of up to cycle_count_lean_max_length; a longer
- * bound is refused before anything changes.
+ * nothing in the result. The engine counts lengths of up to cycle_count_lean_max_length. A longer
+ * bound is refused in normalize and not in begin_update, because the bound depends on the vertices
+ * after the batch; that is before the commit, so nothing has changed (ADR 0122, amendment).
  */
 #pragma once
 
@@ -866,7 +867,7 @@ class cycle_count_problem final
   std::int64_t bound_before_ = 2;                 ///< the histogram bound of G_t
   std::int64_t bound_after_ = 2;                  ///< the histogram bound of G_{t+1}
   std::int64_t device_length_ = 2;                ///< cuda: the bound of the device phases
-  std::int64_t vertices_after_ = 0;               ///< cuda: every id of the batch is below it
+  std::int64_t vertices_after_ = 0;               ///< cuda: every id in the lists is below it
   const normalized_batch<vertex_t>* normalized_ = nullptr;  ///< the framework's Step 0, if any
   /// cuda under as_sets: the engine reads the framework's lists (no copy in the workspace).
   bool lists_shared_ = false;
