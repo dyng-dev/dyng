@@ -209,9 +209,11 @@ not fit it as they stand, and two rules were missing.
 4. **A new engine does not move the code of the others within a cache line.** The linker puts the
    cold code and the start-up code of all objects in front of the ordinary code of the library. So
    the objects of the lean engine moved the unchanged code of the graph reader, the graph and the
-   other algorithms by 32 bytes modulo 64, and the reader took 7 to 8 % more micro-operations from
-   the slow decoder. The object `cpp/src/core/code_start.cpp` is linked first and puts the start of
-   the ordinary code on a 64-byte boundary, where it was by chance before; the reader then takes as
-   many as before. This is not one of the alignment flags that the roadmap defers: every other
-   object file is the same with and without it. Code behind an object that changes its size still
-   moves. The test `code_start` looks at the library.
+   other algorithms by 32 bytes modulo 64. In the golden case `update/DD_k4_25000_25000_s1` on
+   OpenMP, making the random batch then took 48.1 ms instead of 46.4 ms. The object
+   `cpp/src/core/code_start.cpp` is linked first and puts the start of the ordinary code on a
+   64-byte boundary, where it was by chance before; with it the batch took 46.6 ms. The reader took
+   7 to 8 % more micro-operations from the slow decoder and takes as many as before with the object,
+   but its time did not differ measurably. This is not one of the alignment flags that the roadmap
+   defers: every other object file is the same with and without it. Code behind an object that
+   changes its size still moves. The test `code_start` looks at the library.

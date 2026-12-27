@@ -24,6 +24,10 @@ if(NOT _start MATCHES "[048c]0$")
   message(FATAL_ERROR "check_code_start: the code starts at 0x${_start}, not on a cache line")
 endif()
 if(NOT _symbols MATCHES "${_start} T _ZN4dyng17backend_available")
-  message(FATAL_ERROR "check_code_start: core/backend.cpp does not follow code_start.cpp in the link")
+  message(
+    FATAL_ERROR
+      "check_code_start: backend_available() is not at the label 0x${_start}. Either core/backend.cpp "
+      "no longer follows code_start.cpp in the link, or it has a new first function: then name it here"
+  )
 endif()
 message(STATUS "check_code_start: the ordinary code starts at 0x${_start}")
