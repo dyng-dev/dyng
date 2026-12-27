@@ -521,6 +521,7 @@ if(DYNG_ENABLE_CUDA)
             hypergraph/hypergraph_update_test.cpp hypergraph/hypergraph_slack_test.cpp
             hypergraph/hypergraph_slack_overflow_test.cpp
             hypergraph/hypergraph_fixed_point_test.cpp
+            hypergraph/hypergraph_threads_test.cpp
             framework/fake_hyper_kernels.cu
             hypergraph/stream_probe_kernels.cu
     LABELS gpu hypergraph

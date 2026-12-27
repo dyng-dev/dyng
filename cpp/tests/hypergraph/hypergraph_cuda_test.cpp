@@ -40,6 +40,7 @@ cudaError_t queue_delayed_copy(const std::int32_t* from, std::int32_t* to, std::
 
 namespace {
 
+using dyng::test::hyper::failing_resource;
 using dyng::test::hyper::rows;
 using dyng::test::hyper::stream_mix;
 using hgraph = dyng::hypergraph<std::int32_t, dyng::unweighted>;
@@ -189,40 +190,6 @@ TEST(HypergraphCuda, ApplyOnAnotherStreamIsOrderedAfterThatStreamsWork) {
   EXPECT_EQ(cudaStreamDestroy(a), cudaSuccess);
   EXPECT_EQ(cudaStreamDestroy(b), cudaSuccess);
 }
-
-// A device memory resource that fails every allocation after the next n (n < 0: never).
-class failing_resource {
- public:
-  explicit failing_resource(int device) : upstream_(dyng::default_device_memory_resource(device)) {}
-  void* allocate(dyng::stream_ref s, std::size_t bytes, std::size_t alignment) {
-    if (left_ == 0) throw dyng::out_of_memory_error("failing_resource: injected failure");
-    if (left_ > 0) --left_;
-    ++allocations_;
-    return upstream_.allocate(s, bytes, alignment);
-  }
-  void deallocate(dyng::stream_ref s, void* p, std::size_t bytes, std::size_t alignment) noexcept {
-    upstream_.deallocate(s, p, bytes, alignment);
-  }
-  void* allocate_sync(std::size_t bytes, std::size_t alignment) {
-    return allocate(dyng::stream_ref(), bytes, alignment);
-  }
-  void deallocate_sync(void* p, std::size_t bytes, std::size_t alignment) noexcept {
-    deallocate(dyng::stream_ref(), p, bytes, alignment);
-  }
-  [[nodiscard]] dyng::memory_space space() const noexcept {
-    return dyng::memory_space::device;
-  }
-  void fail_after(long long n) {
-    left_ = n;
-  }
-  [[nodiscard]] long long allocations() const {
-    return allocations_;
-  }
-
- private:
-  dyng::memory_resource_ref upstream_;
-  long long left_ = -1, allocations_ = 0;
-};
 
 // M8b review: under line_graph_policy::automatic the first h2h() builds the line graph; an
 // allocation failure at any point of that build (the tree, its row view, the decoded view) is an
