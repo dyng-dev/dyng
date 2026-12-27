@@ -892,7 +892,7 @@ class escher_device_store final : public incidence_store {
       const std::lock_guard<std::mutex> lock(view_mutex_);
       if (!h2v_built_.load(std::memory_order_relaxed)) {
         const scoped_device guard(res_.device());
-        const drain_on_exception drain(res_);  // the first upload may be under way
+        const drain_on_exception drain(res_);  // the first kernels may be under way
         const container_scope container;
         const escher::row_view& rv = h2v_rows_.view();
         buffer<std::int64_t> ptr(res_, static_cast<std::size_t>(bound_) + 1);

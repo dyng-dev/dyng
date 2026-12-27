@@ -237,11 +237,11 @@ hypergraph<vertex_t, weight_t> hypergraph_access::build(
   static_assert(std::is_same_v<vertex_t, std::int32_t>,
                 "hypergraph supports vertex_t = std::int32_t in this release");
   detail::hyper::validate_properties(props);
-  const drain_on_exception drain(res);  // an upload may be under way
   const bool slack = props.storage == hypergraph_storage::slack_csr;
   if (slack) detail::hyper::validate_knobs(knobs);
   DYNG_EXPECTS(hyperedges.num_vertices >= 0, "hypergraph::from_hyperedges: num_vertices ",
                static_cast<std::int64_t>(hyperedges.num_vertices), " is negative");
+  const drain_on_exception drain(res);  // the arrays of a part of the store may be under way
   auto impl = std::make_unique<impl_type>();
   impl->props = props;
   impl->knobs = knobs;
@@ -305,7 +305,7 @@ template <typename vertex_t, typename weight_t>
 hypergraph<vertex_t, weight_t> hypergraph<vertex_t, weight_t>::clone(const resources& res) const
     try {
   const auto& self = readable(impl(), "hypergraph::clone");
-  const detail::drain_on_exception drain(res);  // an upload may be under way
+  const detail::drain_on_exception drain(res);  // a part of the copy may be under way
   auto copy = std::make_unique<impl_type>();
   copy->props = self.props;
   copy->version = self.version;
