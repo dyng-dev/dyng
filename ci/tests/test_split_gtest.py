@@ -12,6 +12,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -307,6 +308,40 @@ def test_a_helper_that_is_left_behind_is_ended_and_not_waited_for(exe: Path, cap
     assert len(pids(exe)) == 5 + 3
     assert not any(alive(pid) for pid in pids(exe))
     assert capsys.readouterr().out.count("this process left others behind; they were ended") == 3
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+def test_what_is_killed_has_ended_when_the_script_goes_on(exe: Path, monkeypatch, stopped) -> None:
+    """SIGKILL returns before the process is gone, on a busy machine long before. Here all but the
+    leader of a group die 0.5 s after it."""
+    killpg, late = os.killpg, []
+
+    def slow_death(group: int, number: int) -> None:
+        if number != signal.SIGKILL:
+            return killpg(group, number)
+        killpg(group, 0)  # raises when nothing is left, as the real one
+        if stopped:
+            os.kill(group, number)
+        late.append(threading.Timer(0.5, killpg, (group, number)))
+        late[-1].start()
+
+    monkeypatch.setattr(split_gtest.os, "killpg", slow_death)
+    if stopped:
+        monkeypatch.setattr(split_gtest, "GRACE_S", 0.1)
+        (exe.parent / "stubborn").touch()
+        (exe.parent / "child").write_text("40")
+        running = [split_gtest.start([str(exe), "--gtest_filter=A.b"], subprocess.STDOUT)]
+        while not (exe.parent / "log").exists():  # written after the child has started
+            time.sleep(0.05)
+        split_gtest.stop(running)
+    else:
+        (exe.parent / "helper").write_text("40")
+        assert split_gtest.main(["--exe", str(exe), "--by", "suite"]) == 0
+    left = [pid for pid in pids(exe) if alive(pid)]
+    for timer in late:
+        timer.join()
+    assert late
+    assert not left
 
 
 # The script as a program, with the signals as a terminal gives them, whatever pytest itself was
