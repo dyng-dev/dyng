@@ -293,8 +293,10 @@ For a changed edge s -> t, with N+(v) the out-neighbours and N-(v) the in-neighb
   (`cycle_count_lean`), which a process loads when it computes a result for this engine, or at its
   first update with it. `resources::warm_up()` loads it with the others.
 - **Limit.** The engine has one join per length, for lengths up to 5. The effective bound
-  min(k, max(n, 2)), with n after the batch and with every vertex that the batch names, must not be
-  larger (Section 6).
+  min(k, max(n, 2)), with n after the batch, must not be larger (Section 6). With set semantics n is
+  exactly the number of vertices after the batch. Without set semantics it also counts a vertex that
+  the batch names only in a self-loop that is dropped, so such a batch can be refused although the
+  graph would stay small enough. The limit of 64 counts n in the same way.
 
 Scratch memory of an update. The lean engine never needs less than the fused engine: the first row
 is what both hold, the others come on top of it. None of them grows with the number of cycles or

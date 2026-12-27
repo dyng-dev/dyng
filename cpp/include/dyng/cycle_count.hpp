@@ -184,9 +184,10 @@ struct options {
   /// (docs/algorithms/cycle_count.md, Section 5). compute() runs the same static count with both. The
   /// lean engine counts cycles of up to 5 vertices: if the effective bound min(max_length, n) is
   /// larger, compute() and update() throw not_supported_error before anything changes, and update()
-  /// uses the n after the batch, with every vertex that the batch names. So without a bound it takes
-  /// graphs of up to 5 vertices. As in the case of the limit of 64, compute() of a graph without
-  /// edges returns the zero histogram before the bound is checked.
+  /// uses the n after the batch. Without set semantics that n also counts a vertex which the batch
+  /// names only in a self-loop that is dropped. So without a bound the engine takes graphs of up to
+  /// 5 vertices. As in the case of the limit of 64, compute() of a graph without edges returns the
+  /// zero histogram before the bound is checked.
   engine cuda_engine = engine::automatic;
   /// The scheduler of the static count on the cuda backend (ignored elsewhere). A tunable.
   cuda_scheduler scheduler = cuda_scheduler::work_queue;
@@ -496,7 +497,7 @@ template <typename vertex_t, typename edge_t, typename weight_t>
  *         the batch names) would exceed 64 (nothing is changed).
  * @throws not_supported_error    if the backend of `res` is not available for cycle_count, or on
  *         cuda options::cuda_engine is engine::operators, or engine::lean and the effective bound
- *         after the batch (with every vertex the batch names) would exceed 5 (nothing is changed).
+ *         after the batch (its n as options::cuda_engine says) would exceed 5 (nothing is changed).
  * @throws internal_error         if a bucket would become negative (then the graph was updated and
  *         `r` is left unusable).
  * @throws capacity_error         if a count exceeds 2^64 - 1 (host backends, and on cuda the
