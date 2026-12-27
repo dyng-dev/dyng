@@ -22,7 +22,24 @@
 
 #include <cuda_runtime_api.h>
 
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdint>
 #include <string>
+#include <utility>
+
+// NOLINTBEGIN(bugprone-reserved-identifier, readability-identifier-naming): names of the C library
+// and the compiler. glibc's registration of a function that runs when the calling thread ends
+// (since 2.18; what a C++ thread_local object with a destructor uses, if libstdc++ knows it), and
+// the handle that names this library in it.
+extern "C" {
+int __cxa_thread_atexit_impl(void (*function)(void*), void* object, void* library)
+    __attribute__((weak));
+extern void* __dso_handle __attribute__((visibility("hidden")));
+}
+// NOLINTEND(bugprone-reserved-identifier, readability-identifier-naming)
 
 namespace dyng::detail {
 
@@ -71,6 +88,99 @@ std::string cuda_error_message(cudaError_t status, const char* call, const char*
     message += no_kernel_image_hint();
   }
   return message;
+}
+
+// ----------------------------------------------------------------------------------------------
+// The end of a host thread (ADR 0133)
+//
+// With driver 590 a host thread never ends if it has taken memory from a CUDA pool on its
+// per-thread default stream, or returned some, and work is under way on that stream when it ends:
+// the driver's clean-up of the thread waits for ever, and so does every join() of it. So a thread
+// that used a device through dynG waits for its stream on that device before the driver cleans up.
+//
+// A thread_local object with a destructor would do the same, but not everywhere: a libstdc++ that
+// was built without __cxa_thread_atexit_impl runs such destructors after the driver's clean-up,
+// and in a library that dlclose() has unmapped. glibc's own function runs before the clean-up,
+// keeps the library mapped until the thread has ended, and can be used again while it runs, for an
+// object of the thread that is destroyed later and uses dynG once more.
+// ----------------------------------------------------------------------------------------------
+
+/// The devices the calling thread has used: bit d for device d, the last bit for all from 63 on.
+/// It has no destructor, so it is valid as long as the thread runs.
+thread_local std::uint64_t thread_devices = 0;
+
+constexpr std::uint64_t device_bit(int device) noexcept {
+  return std::uint64_t{1} << std::min(device, 63);
+}
+
+/// Whether the calling thread is the first one of its process. Nothing waits at its end, which is
+/// the end of the process, where CUDA must not be called any more. The thread that called fork()
+/// is the first one of the child, and the child cannot use CUDA at all.
+bool is_first_thread() noexcept {
+  return static_cast<pid_t>(::syscall(SYS_gettid)) == ::getpid();
+}
+
+/// Whether a device has a context (true if nobody can say). A wait on a device without one, after
+/// cudaDeviceReset(), would create it again. The runtime cannot tell, the driver can.
+bool has_context(int device) noexcept {
+  using context_state = int (*)(int device, unsigned int* flags, int* active);
+  static const context_state query = []() noexcept -> context_state {
+    constexpr const char* name = "cuDevicePrimaryCtxGetState";
+    void* function = nullptr;
+    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+#if CUDART_VERSION >= 12050
+    const cudaError_t status =
+        cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &found);
+#else
+    const cudaError_t status = cudaGetDriverEntryPoint(name, &function, cudaEnableDefault, &found);
+#endif
+    return status == cudaSuccess && found == cudaDriverEntryPointSuccess
+               ? reinterpret_cast<context_state>(function)
+               : nullptr;
+  }();
+  unsigned int flags = 0;
+  int active = 1;
+  return query == nullptr || query(device, &flags, &active) != 0 || active != 0;
+}
+
+/// Runs when a thread ends that used a device: waits for its per-thread default stream on every
+/// device it used. Errors are ignored: nobody is left who could act on them. The wait is not one
+/// of a call, so it does not count as a host synchronization (invariant I9).
+void wait_at_thread_end(void* /*object*/) noexcept {
+  const std::uint64_t used = std::exchange(thread_devices, 0);
+  int count = 0;
+  int before = -1;
+  if (is_first_thread() || cudaGetDeviceCount(&count) != cudaSuccess ||
+      cudaGetDevice(&before) != cudaSuccess) {
+    return;
+  }
+  int current = before;
+  for (int device = 0; device < count; ++device) {
+    if ((used & device_bit(device)) == 0 || !has_context(device)) {
+      continue;
+    }
+    if (device != current && cudaSetDevice(device) != cudaSuccess) {
+      continue;
+    }
+    current = device;
+    (void)cudaStreamSynchronize(cudaStreamPerThread);
+  }
+  if (current != before && has_context(before)) {
+    (void)cudaSetDevice(before);  // for objects of the thread that are destroyed later
+  }
+}
+
+/// Makes the end of the calling thread wait for its work on `device`. Called before work is put
+/// on a stream of the device: one test of a thread_local word after the first time.
+void guard_thread_end(int device) noexcept {
+  const std::uint64_t bit = device_bit(device);
+  if ((thread_devices & bit) != 0) {
+    return;
+  }
+  if (thread_devices == 0 && !is_first_thread() && __cxa_thread_atexit_impl != nullptr) {
+    (void)__cxa_thread_atexit_impl(&wait_at_thread_end, nullptr, &__dso_handle);
+  }
+  thread_devices |= bit;
 }
 
 }  // namespace
@@ -157,6 +267,7 @@ scoped_device::scoped_device(int device) {
   } else {
     previous_ = -1;  // nothing to restore
   }
+  guard_thread_end(device);
 }
 
 scoped_device::~scoped_device() {
@@ -227,8 +338,7 @@ std::size_t cuda_warm_up_groups(int device, stream_ref stream, memory_resource_r
 
 void cuda_copy_bytes(void* dst, const void* src, std::size_t bytes, stream_ref stream, int device) {
   if (device < 0) {
-    DYNG_CUDA_TRY(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, native(stream)));
-    return;
+    DYNG_CUDA_TRY(cudaGetDevice(&device));
   }
   const scoped_device guard(device);
   DYNG_CUDA_TRY(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, native(stream)));

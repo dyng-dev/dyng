@@ -1929,11 +1929,39 @@ if(DYNG_ENABLE_CUDA)
       cuda/cuda_resources_test.cpp
       cuda/cuda_test_kernels.cu
       cuda/cuda_workspace_test.cpp
+      cuda/thread_end_test.cpp
+      hypergraph/stream_probe_kernels.cu
     LABELS gpu core
   )
   target_include_directories(dyng_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_cuda_tests)
 
+  # The end of a thread that used dynG from a library loaded with dlopen() (ADR 0133): the program links
+  # GoogleTest only, and the module brings dynG.
+  add_library(
+    dyng_thread_end_plugin MODULE cuda/thread_end_plugin.cpp hypergraph/stream_probe_kernels.cu
+  )
+  target_link_libraries(dyng_thread_end_plugin PRIVATE dyng::dyng ${DYNG_CUDART_TARGET})
+  target_compile_features(dyng_thread_end_plugin PRIVATE cxx_std_17)
+  dyng_set_warnings(dyng_thread_end_plugin)
+  dyng_set_cuda_options(dyng_thread_end_plugin)
+  add_executable(dyng_thread_end_dlopen_tests cuda/thread_end_dlopen_test.cpp)
+  add_dependencies(dyng_thread_end_dlopen_tests dyng_thread_end_plugin)
+  target_link_libraries(
+    dyng_thread_end_dlopen_tests PRIVATE dyng_test_support GTest::gtest GTest::gtest_main Threads::Threads
+                                         ${CMAKE_DL_LIBS}
+  )
+  target_compile_features(dyng_thread_end_dlopen_tests PRIVATE cxx_std_17)
+  target_compile_definitions(
+    dyng_thread_end_dlopen_tests PRIVATE DYNG_TEST_PLUGIN="$<TARGET_FILE:dyng_thread_end_plugin>"
+  )
+  dyng_set_warnings(dyng_thread_end_dlopen_tests)
+  set_property(GLOBAL APPEND PROPERTY DYNG_GPU_TEST_TARGETS dyng_thread_end_dlopen_tests)
+  gtest_discover_tests(
+    dyng_thread_end_dlopen_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "gpu;core" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
+  )
   # Kernel groups (ADR 0109 part B): an executable of its own, so that CTest's process per test
   # starts with no group loaded.
   dyng_add_test(NAME dyng_kernel_groups_tests SOURCES cuda/kernel_groups_test.cpp LABELS gpu core)
