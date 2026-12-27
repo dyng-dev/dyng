@@ -30,8 +30,14 @@ dyng_add_test(
 if(DYNG_ENABLE_OPENMP)
   target_link_libraries(dyng_core_tests PRIVATE OpenMP::OpenMP_CXX)
 endif()
-if(BUILD_SHARED_LIBS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_NM)
+if(BUILD_SHARED_LIBS
+   AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"
+   AND CMAKE_NM
+   AND NOT DYNG_SANITIZE
+)
   # A new engine must not move the code of the others within a cache line (core/code_start.cpp).
+  # Not with a sanitizer: GCC then puts start-up code of its own into that object, in front of the
+  # first function.
   add_test(
     NAME code_start
     COMMAND "${CMAKE_COMMAND}" -DNM=${CMAKE_NM} "-DLIBRARY=$<TARGET_FILE:dyng>" -P
