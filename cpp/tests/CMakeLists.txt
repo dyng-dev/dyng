@@ -2079,6 +2079,20 @@ if(_dyng_any_engine_option)
                                                                    DYNG_TEST_CUDA=1)
   endif()
 endif()
+# The calls of every algorithm built here are finished when they return or throw, and a host thread
+# that made one of them ends (ADR 0133).
+if(DYNG_ENABLE_CUDA AND _dyng_algorithms)
+  dyng_add_test(
+    NAME dyng_algorithm_threads_cuda_tests
+    SOURCES algorithms/algorithm_threads_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu
+    TEST_PREFIX "cuda."
+  )
+  target_include_directories(dyng_algorithm_threads_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  target_compile_definitions(dyng_algorithm_threads_cuda_tests PRIVATE ${_dyng_algorithm_defines}
+                                                                        DYNG_TEST_CUDA=1)
+  dyng_set_cuda_options(dyng_algorithm_threads_cuda_tests)  # the kernel in front of the calls
+endif()
 foreach(_dyng_algorithm IN LISTS _dyng_algorithms)
   set(_suite "algorithms/${_dyng_algorithm}/${_dyng_algorithm}_conformance_test.cpp")
   if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${_suite}")

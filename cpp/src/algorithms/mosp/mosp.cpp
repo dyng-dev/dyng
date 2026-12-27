@@ -33,6 +33,7 @@
 #include "algorithms/sssp/problem.hpp"
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "framework/budgets.hpp"
@@ -681,6 +682,7 @@ template <typename vertex_t, typename distance_t>
 result<vertex_t, distance_t> result<vertex_t, distance_t>::clone(const resources& res) const try {
   const auto& st = detail::checked(impl_.get(), "mosp::result::clone");
   detail::expect_supported_backend(res, "mosp::result::clone");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   auto copy = std::make_unique<state_type>();
   copy->source = st.source;
   copy->opt = st.opt;
@@ -746,6 +748,7 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::from_arrays(
     const options& opt) try {
   static_assert(std::is_same_v<distance_t, std::int64_t>, "mosp: distance_t must be int64_t");
   detail::expect_supported_backend(res, "mosp::result::from_arrays");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   detail::expect_graph(g, "mosp::result::from_arrays");
   detail::graph_access::expect_placement(res, g, "mosp::result::from_arrays");
   detail::expect_cuda_engine(res, opt, "mosp::result::from_arrays");
@@ -791,6 +794,7 @@ mosp::result<vertex_t> mosp_compute(const resources& res,
                                     const graph<vertex_t, edge_t, weight_t>& g, vertex_t source,
                                     const mosp::options& opt) try {
   expect_supported_backend(res, "mosp::compute");
+  const drain_on_exception drain(res);  // an upload may be under way
   scoped_stage stage(res, "mosp.compute");
   expect_graph(g, "mosp::compute");
   graph_access::expect_placement(res, g, "mosp::compute");

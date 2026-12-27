@@ -50,6 +50,7 @@
  */
 #pragma once
 
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "framework/budgets.hpp"
 #include "framework/conformance.hpp"
@@ -534,6 +535,7 @@ class static_enactor {
             : hook_detail::has_count<problem_t, new_view<container_type>>::value;
     const hook_stages& names = stages_of<problem_t>();
     const resources& res = ctx.res();
+    const drain_on_exception drain(res);  // the hooks may throw with work under way
     stats_type stats;
     const engine chosen = enactor_detail::choose_engine(p_, ctx, has_fused, has_operators, has_lean,
                                                         names.compute_function);

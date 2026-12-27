@@ -13,6 +13,7 @@
 #include "algorithms/hyper_sssp/problem.hpp"
 #include "algorithms/hyper_sssp/virtual_endpoints.hpp"
 #include "core/budget_counters.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
@@ -1093,6 +1094,7 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::clone(const resources
   constexpr const char* what = "hyper_sssp::result::clone";
   const auto& st = detail::checked(impl_.get(), what);
   detail::expect_backend(res, what);
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   auto copy = std::make_unique<detail::hyper_sssp_state>();
   copy->opt = st.opt;
   copy->endpoints = st.endpoints;

@@ -165,8 +165,8 @@ void create_state(const resources& res, std::int64_t n, const edge_t* row_ptr,
   }
   DYNG_CUDA_TRY(cudaMemsetAsync(out.new_stamp.data(), 0, nn * sizeof(std::int32_t), stream));
   DYNG_CUDA_TRY(cudaMemsetAsync(out.stamp.data(), 0, nn * sizeof(std::int32_t), stream));
+  std::vector<std::int32_t> classes(static_cast<std::size_t>(n));
   if (n > 0) {
-    std::vector<std::int32_t> classes(static_cast<std::size_t>(n));
     for (std::size_t v = 0; v < classes.size(); ++v) {
       classes[v] = seeds[v];
     }
@@ -175,8 +175,8 @@ void create_state(const resources& res, std::int64_t n, const edge_t* row_ptr,
                                   stream));
     DYNG_CUDA_TRY(cudaMemcpyAsync(out.labels.data(), labels, classes.size() * sizeof(float),
                                   cudaMemcpyHostToDevice, stream));
-    DYNG_CUDA_TRY(cudaStreamSynchronize(stream));  // the pageable sources
   }
+  DYNG_CUDA_TRY(cudaStreamSynchronize(stream));  // the pageable sources, and the fills (@sync)
 }
 
 void upload_state(const resources& res, std::int64_t n, const int (&capacity)[num_degree_bins],
@@ -201,10 +201,10 @@ void upload_state(const resources& res, std::int64_t n, const int (&capacity)[nu
   // The batch stamps only identify the vertices of the current batch: every later batch stamp is
   // larger than any earlier one, so 0 is safe for a copy.
   DYNG_CUDA_TRY(cudaMemsetAsync(out.new_stamp.data(), 0, nn * sizeof(std::int32_t), stream));
+  const auto count = static_cast<std::size_t>(n);
+  std::vector<std::int32_t> classes(count);
+  std::vector<std::int32_t> stamps(count);
   if (n > 0) {
-    const auto count = static_cast<std::size_t>(n);
-    std::vector<std::int32_t> classes(count);
-    std::vector<std::int32_t> stamps(count);
     for (std::size_t v = 0; v < count; ++v) {
       classes[v] = seeds[v];
       stamps[v] = static_cast<std::int32_t>(stamp[v]);
@@ -215,8 +215,8 @@ void upload_state(const resources& res, std::int64_t n, const int (&capacity)[nu
                                   cudaMemcpyHostToDevice, stream));
     DYNG_CUDA_TRY(cudaMemcpyAsync(out.labels.data(), labels, count * sizeof(float),
                                   cudaMemcpyHostToDevice, stream));
-    DYNG_CUDA_TRY(cudaStreamSynchronize(stream));
   }
+  DYNG_CUDA_TRY(cudaStreamSynchronize(stream));  // the pageable sources, and the fill (@sync)
 }
 
 void download_state(const state& in, std::vector<float>& labels, std::vector<std::int64_t>& stamp) {
@@ -623,6 +623,9 @@ int compute(const resources& res, const graph<std::int32_t, edge_t, float>& g,
   auto lease = resources_access::workspaces(res).template acquire<irlp_workspace>(res);
   const int iterations = run_irlp(res, r, st.gt_class.data(), st.labels.data(), delta,
                                   max_iterations, lease.get(), capped);
+  // The end of the call (@sync): after an odd number of iterations the labels are copied into place
+  // behind the last wait.
+  res.synchronize();
   if (lp_trace::writer* trace = lp_trace::writer::get()) {
     const auto labels = download(st.labels.data(), static_cast<std::size_t>(n), native(res));
     lp_trace::record rr = trace->begin("irlp_snapshot", -1);
