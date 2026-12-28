@@ -1,7 +1,8 @@
 # ADR 0016: CUDA execution resources (streams, memory, errors, warm-up)
 
 - **Status:** Proposed (M1b); accepted with the 0.1 API freeze (M3). Amended by the M1b review
-  (items 10 and 11; 2026-09-28).
+  (items 10 and 11; 2026-09-28). ADR 0133 (2026-12-27) adds what happens when a thread ends
+  (item 10).
 - **Date:** 2026-09-27
 - **Deciders:** S M Shovan (lead maintainer)
 
@@ -81,7 +82,8 @@ not fixed by the plan; this ADR fixes them.
     `release_workspaces()`, `set_memory_resource()` and the pool's destructor wait for the fences
     before freeing (so they are `@sync` now). A result whose arrays were allocated on one stream
     and are replaced through a handle on another (vertex growth) moves them to the updating
-    stream before releasing them (`buffer::set_stream()`).
+    stream before releasing them (`buffer::set_stream()`). A host thread that used a
+    device waits for its per-thread default stream when it ends (ADR 0133).
 
 11. **Implicit copies of inputs (M1b review).** PLAN 4.7.1: every function that consumes arrays
     accepts any memory space and copies once when the space does not match; `copy_policy` decides

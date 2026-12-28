@@ -54,3 +54,29 @@ a call on one stream and the next call on another; containers and results are no
 Memory that a call replaces, such as the device copy of the graph's previous version or a
 result's arrays outgrown by new vertices, is released in the order of that call's stream, after
 the work the call queued there, whichever stream it was allocated on (ADR 0016, ADR 0120).
+
+## Host threads
+
+A `resources` handle may be used from any host thread. With the default stream every thread has a
+stream of its own on each device, so work of different threads is not ordered unless the caller
+orders it, as above.
+
+What a thread may rely on:
+
+- **A synchronous call has finished when it returns, and also when it throws.** Nothing that the
+  call put on the device is under way then, on the stream of the caller or on that of the
+  container.
+- **A thread that used dynG may end at any time.** When it ends it waits for the work on its default
+  stream, on every device that it used through dynG: work of asynchronous functions such as `copy()`
+  and `buffer`, and the program's own work on that stream. It does not wait for streams that the
+  program created. The wait matters: with some NVIDIA drivers (590 is one) a thread that ends with
+  work under way on its default stream, and that has used a CUDA memory pool there, never ends, and
+  `join()` waits for ever.
+- **Pools of threads need nothing special**, and neither do Python's `threading`,
+  `concurrent.futures` and `asyncio.to_thread`.
+
+Three limits: after an error that makes the device unusable (an illegal address in a kernel of the
+program) only `cudaDeviceReset()` helps; the first thread of the process does not wait at its end,
+which is the end of the process; and a child of `fork()` cannot use CUDA at all. In dynG 0.4.0 and
+earlier a thread does not wait by itself: call `resources::synchronize()` as the last thing in every
+thread or task that used the device (ADR 0133).
