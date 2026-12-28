@@ -2319,6 +2319,54 @@ def test_the_0_4_gpu_local_steps_hold_label_propagations_step(cert) -> None:
     assert block.index(step) < block.index("# M11 slack_csr / hyper_sssp")
 
 
+def test_the_0_5_gpu_local_steps_hold_the_two_gpu_step(cert) -> None:
+    """ADR 0131: the step on two cards is in the one (0, 5) key of GPU_LOCAL_STEPS, so a 0.5
+    certificate needs it passed, its release candidates and later series too, and a 0.4 one does
+    not know it. A record made on a machine with one card ("skipped") does not certify 0.5."""
+    step = "two-gpu (parts on both cards, broken exchanges)"
+    assert cert.GPU_LOCAL_STEPS[(0, 5)] == [step]
+    for version in ("0.5.0rc1", "0.5.0", "0.6.0"):
+        assert step in cert.gpu_local_steps(version), version
+        assert set(cert.gpu_local_steps("0.4.0")) < set(cert.gpu_local_steps(version))
+    for version in ("0.4.0", "0.4.1", "0.3.0"):
+        assert step not in cert.gpu_local_steps(version), version
+    assert cert.step_since(step) == (0, 5)
+    source = (REPO / "parity" / "certify.py").read_text()
+    # As for (0, 4): a dict keeps only the last of two equal keys, so the source is counted.
+    table = source[source.index("GPU_LOCAL_STEPS = {") :]
+    table = table[: table.index("\n}\n")]
+    assert table.count("(0, 5): [") == 1
+    block = table.split("(0, 5): [", 1)[1].split("],", 1)[0]
+    assert block.index("# Code on several parts (ADR 0131)") < block.index(step)
+    script = (REPO / "ci" / "gpu_local.sh").read_text()
+    for result in ("passed", "skipped", "FAILED"):
+        assert f'record "{step}" {result}' in script
+
+
+def test_a_0_5_record_with_the_two_gpu_step_skipped_does_not_certify(cert, certified) -> None:
+    """The same through `certify.py write`: the step skipped, partial or missing is a problem of a
+    0.5 certificate and none of a 0.3 one, whose series did not have it."""
+    results, write, problems = certified
+    step = "two-gpu (parts on both cards, broken exchanges)"
+    message = f"check gpu_local: the step {step} did not pass or was not run"
+    write("0.5.0rc1")
+    assert message not in problems()
+    for result in ("skipped", "partial", None):
+
+        def edit(cs: list[dict], result: str | None = result) -> None:
+            steps = next(c for c in cs if c["name"] == "gpu_local")["steps"]
+            if result is None:
+                del steps[step]
+            else:
+                steps[step] = result
+
+        full = _edit_checks(results, edit)
+        assert write("0.5.0rc1") == 1
+        assert f"{message} ({result or 'not in the record'}; required from 0.5)" in problems()
+        assert write("0.3.0rc1") == 0, problems()
+        (results / "checks.json").write_text(full)
+
+
 def test_gpu_local_judges_the_in_place_cloud_by_the_rate_rule() -> None:
     """R040 (ADR 0110; the author's decisions of 2026-11-18 on ADR 0111): ci/gpu_local.sh's
     label_propagation step reads the in_place cloud under the certificate's rate rule (30 port and

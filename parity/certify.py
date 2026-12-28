@@ -397,7 +397,8 @@ REQUIRED_CHECKS = {
 # container's and triad_count's sanitizers and replays and count_local_patterns (R030 review: until
 # then only memcheck, synccheck and racecheck were required, so a 0.3 record with the new steps
 # skipped would have certified); from 0.4 the steps of M10 and M11, each milestone in its own
-# commented sub-list of the one (0, 4) key (a second (0, 4) key would silently replace the first).
+# commented sub-list of the one (0, 4) key (a second (0, 4) key would silently replace the first);
+# from 0.5 the steps of the code on several GPUs, in the one (0, 5) key in the same way.
 GPU_LOCAL_STEPS = {
     (0, 1): [
         "build",
@@ -430,6 +431,10 @@ GPU_LOCAL_STEPS = {
         "slack_csr replays (cuda, make test; ids, pairs, counters, device layout)",
         "hyper_sssp sanitizers (all four tools; the engine's tests, forced fallbacks)",
         "hyper_sssp replays (cuda, make test; three modes, both engines, update == compute)",
+    ],
+    (0, 5): [
+        # Code on several parts (ADR 0131)
+        "two-gpu (parts on both cards, broken exchanges)",
     ],
 }
 # The results of a step of ci/gpu_local.sh that are not a failure (only "passed" counts as run).
