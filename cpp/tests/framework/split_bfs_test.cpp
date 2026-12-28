@@ -727,8 +727,9 @@ void expect_no_silent_error_after_a_refused_allocation(const chain& c, int part)
     };
     update(0);
     ASSERT_EQ(engine.levels(), c.states[0].levels);
-    for (int p = 0; p < group.num_parts(); ++p) {
-      dyng::test::queue_spin(native(p));
+    for (int p = 0; p < group.num_parts(); ++p) {  // each of them has the longest one in turn
+      dyng::test::queue_spin(native(p), p == at % group.num_parts() ? dyng::test::spin_cycles
+                                                                    : dyng::test::spin_cycles / 20);
     }
     refusing.refuse(at);
     refused = false;

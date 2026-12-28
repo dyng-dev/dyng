@@ -145,9 +145,9 @@ __global__ void slow_copy_kernel(const std::uint32_t* from, std::uint32_t* to, s
 
 /// Queues slow_copy_kernel and does not wait for it, also in a build that checks every kernel.
 void queue_slow_copy(const dyng::resources& res, const std::uint32_t* from, std::uint32_t* to,
-                     std::uint32_t n) {
+                     std::uint32_t n, long long cycles = a_while) {
   const scoped_device guard(res.device());
-  slow_copy_kernel<<<1, 256, 0, native(res)>>>(from, to, n, a_while);
+  slow_copy_kernel<<<1, 256, 0, native(res)>>>(from, to, n, cycles);
   DYNG_CUDA_TRY(cudaGetLastError());
 }
 
@@ -701,22 +701,29 @@ bool is_idle(const part_group& group, int part) {
   return cudaStreamQuery(native(group.res(part))) == cudaSuccess;
 }
 
-/// An exception leaves the scope of a guard while a kernel of every part runs.
+/// An exception leaves the scope of a guard while a kernel of every part runs. One of them takes much
+/// longer than the others, each in turn: a guard that forgets this part is noticed, whichever it is.
 void expect_an_exception_waits_for_all_parts(const std::vector<int>& devices) {
   constexpr std::uint32_t n = 1000;
+  SCOPED_TRACE("parts on " + placement_name(devices));
   auto group = make_group(devices);
   auto from = group.make_array<std::uint32_t>("from", part_access::own, same_size(devices, n));
   auto to = group.make_array<std::uint32_t>("to", part_access::own, same_size(devices, n));
-  try {
-    const framework::drain_parts_on_exception drain(group);
-    for (int part = 0; part < group.num_parts(); ++part) {
-      queue_slow_copy(group.res(part), from.own(part).data(), to.own(part).data(), n);
+  for (int longest = 0; longest < group.num_parts(); ++longest) {
+    SCOPED_TRACE("the longest kernel is that of part " + std::to_string(longest));
+    try {
+      const framework::drain_parts_on_exception drain(group);
+      for (int part = 0; part < group.num_parts(); ++part) {
+        queue_slow_copy(group.res(part), from.own(part).data(), to.own(part).data(), n,
+                        part == longest ? a_while : a_while / 20);
+      }
+      throw std::runtime_error("of the test");
+    } catch (const std::runtime_error&) {
+      for (int part = 0; part < group.num_parts(); ++part) {
+        EXPECT_TRUE(is_idle(group, part)) << "a kernel of part " << part << " is under way";
+      }
     }
-    throw std::runtime_error("of the test");
-  } catch (const std::runtime_error&) {
-    for (int part = 0; part < group.num_parts(); ++part) {
-      EXPECT_TRUE(is_idle(group, part)) << "a kernel of part " << part << " is under way";
-    }
+    group.synchronize();
   }
 }
 
@@ -727,7 +734,7 @@ TEST(PartsOnCards, AnExceptionWaitsForAllParts) {
 
 TEST(PartsOnTwoCards, AnExceptionWaitsForAllParts) {
   DYNG_NEED_CARDS(2);
-  expect_an_exception_waits_for_all_parts({0, 1});
+  expect_an_exception_waits_for_all_parts({0, 1, 0});
   expect_an_exception_waits_for_all_parts({1, 0});
 }
 
@@ -748,20 +755,32 @@ TEST(CudaApiErrors, AnArrayThatFailsHasWaitedForItsFirstPieces) {
 }
 
 /// A host thread takes memory on its default stream, starts a kernel on the stream of every part and
-/// ends. The streams of the parts do not hold it, and nobody has to wait for them before.
+/// ends. The kernels run until the host lets them go, which it does when the thread has ended. If the
+/// thread waited for a part, that kernel would run into its limit and never see the flag.
 void expect_a_thread_ends_beside_its_parts(const std::vector<int>& devices) {
-  constexpr std::uint32_t n = 1000;
+  constexpr std::size_t bytes = 1000;
+  constexpr long long limit = 6'000'000'000;  // about 3.5 s
   auto group = make_group(devices);
-  auto from = group.make_array<std::uint32_t>("from", part_access::own, same_size(devices, n));
-  auto to = group.make_array<std::uint32_t>("to", part_access::own, same_size(devices, n));
+  std::uint32_t* words = nullptr;  // the flag, and what the kernel of each part saw
+  DYNG_CUDA_TRY(
+      cudaHostAlloc(&words, (1 + devices.size()) * sizeof(std::uint32_t), cudaHostAllocPortable));
+  std::fill_n(words, 1 + devices.size(), 0U);
   dyng::test::run_in_a_thread("a thread that used parts", [&] {
     for (int part = 0; part < group.num_parts(); ++part) {
       dyng::memory_resource_ref memory = group.res(part).memory();
-      memory.deallocate_sync(memory.allocate_sync(n, 8), n, 8);
-      queue_slow_copy(group.res(part), from.own(part).data(), to.own(part).data(), n);
+      memory.deallocate_sync(memory.allocate_sync(bytes, 8), bytes, 8);
+      const scoped_device guard(group.device(part));
+      wait_for_host_kernel<<<1, 1, 0, native(group.res(part))>>>(words, words + 1 + part, limit);
+      DYNG_CUDA_TRY(cudaGetLastError());
     }
   });
+  framework::store_word_now(words, 1U);
   group.synchronize();
+  for (int part = 0; part < group.num_parts(); ++part) {
+    EXPECT_EQ(framework::load_word_now(words + 1 + part), 1U)
+        << "the thread waited for the kernel of part " << part;
+  }
+  DYNG_CUDA_TRY(cudaFreeHost(words));
 }
 
 TEST(PartsOnCards, AThreadEndsWhileItsPartsWork) {
