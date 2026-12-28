@@ -1805,10 +1805,10 @@ struct growing_step {
 /// out-edges of the hub and one for the edge root -> s, and it lies on three cycles of length 4,
 /// root -> s -> hub -> leaf -> root, and on one of length 5.
 struct growing_example {
-  static constexpr std::int32_t sources = 1200;  ///< the first half of them starts with its edge
-  std::int32_t leaves;                           ///< the out-degree of the hub, vertex 0
-  std::vector<cc_edge> edges;                    ///< the edges of the graph
-  std::vector<char> present;                     ///< per source: is its edge in the graph
+  static constexpr std::int32_t sources = 300;  ///< the first half of them starts with its edge
+  std::int32_t leaves;                          ///< the out-degree of the hub, vertex 0
+  std::vector<cc_edge> edges;                   ///< the edges of the graph
+  std::vector<char> present;                    ///< per source: is its edge in the graph
 
   explicit growing_example(std::int32_t out_degree) : leaves(out_degree), present(sources, 0) {
     for (std::int32_t leaf = 1; leaf <= leaves; ++leaf) {
@@ -1914,15 +1914,12 @@ void check_growing_batches(std::int32_t leaves, const cycle_count_lean_knobs& kn
 }
 
 // The sizes that everybody runs: a hub of 100,000 out-edges, so the 4 Mi pairs of a chunk are those
-// of 41 changes.
+// of 41 changes, and only a pass with more of them reads the array. The batches are not larger than
+// that takes, because racecheck runs them too.
 TEST_F(CycleCountLean, GrowingBatchesAtAHubStayWithinTheBudget) {
-  check_growing_batches(100000, {},
-                        {{60, 60, 0, 0},
-                         {60, 60, 0, 0},
-                         {120, 120, 1, 0},
-                         {120, 120, 0, 0},
-                         {280, 280, 1, 0},
-                         {280, 280, 0, 0}});
+  check_growing_batches(
+      100000, {},
+      {{45, 5, 0, 0}, {5, 45, 0, 0}, {70, 5, 1, 0}, {5, 70, 0, 0}, {110, 5, 1, 0}, {5, 110, 0, 0}});
 }
 
 // The same with tiny sizes, where both arrays grow, together or alone, and in the middle of an
@@ -1934,37 +1931,37 @@ TEST_F(CycleCountLean, GrowingBatchesWithTinySizesStayWithinTheBudget) {
     cycle_count_lean_knobs knobs;
     knobs.pair_chunk = 40;
     check_growing_batches(leaves, knobs,
-                          {{60, 60, 0, 0},
-                           {60, 60, 0, 0},
-                           {120, 120, 1, 0},
-                           {30, 200, 1, 0},
-                           {200, 30, 0, 0},
-                           {280, 280, 0, 0}});
+                          {{12, 12, 0, 0},
+                           {12, 12, 0, 0},
+                           {24, 24, 1, 0},
+                           {6, 40, 1, 0},
+                           {40, 6, 0, 0},
+                           {56, 56, 0, 0}});
   }
   {
     SCOPED_TRACE("a table per change");
     cycle_count_lean_knobs knobs;
     knobs.table_slots = 9;
     check_growing_batches(leaves, knobs,
-                          {{60, 60, 0, 0},
-                           {60, 60, 0, 0},
-                           {120, 120, 0, 1},
-                           {30, 200, 0, 1},
-                           {200, 30, 0, 0},
-                           {280, 280, 0, 0}});
+                          {{12, 12, 0, 0},
+                           {12, 12, 0, 0},
+                           {24, 24, 0, 1},
+                           {6, 40, 0, 1},
+                           {40, 6, 0, 0},
+                           {56, 56, 0, 0}});
   }
   {
     SCOPED_TRACE("both");
     cycle_count_lean_knobs knobs;
-    knobs.pair_chunk = 3100;  // 100 changes
+    knobs.pair_chunk = 620;  // 20 changes
     knobs.table_slots = 9;
     check_growing_batches(leaves, knobs,
-                          {{20, 20, 0, 0},
-                           {20, 20, 0, 0},
-                           {40, 60, 0, 1},
-                           {120, 200, 1, 1},
-                           {320, 320, 1, 0},
-                           {320, 320, 0, 0}});
+                          {{4, 4, 0, 0},
+                           {4, 4, 0, 0},
+                           {8, 12, 0, 1},
+                           {24, 40, 1, 1},
+                           {64, 64, 1, 0},
+                           {64, 64, 0, 0}});
   }
 }
 
