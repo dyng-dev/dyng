@@ -7,6 +7,8 @@
  *        a stream of the caller's choice (M8b review: apply() on another stream than the
  *        hypergraph's).
  */
+#include "support/cycle_count.hpp"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -19,8 +21,8 @@ namespace {
 __global__ void delayed_copy_kernel(const std::int32_t* from, std::int32_t* to, std::size_t n,
                                     long long spin_cycles) {
   if (blockIdx.x == 0 && threadIdx.x == 0) {
-    const long long start = clock64();
-    while (clock64() - start < spin_cycles) {
+    cycle_count waited(clock64());  // not clock64() - start: another process can reset the clock
+    while (waited.read(clock64()) < spin_cycles) {
     }
   }
   __syncthreads();

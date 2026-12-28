@@ -235,7 +235,7 @@ dyng_add_module(
 
 dyng_add_module(
   NAME framework SOURCES src/framework/budgets.cpp src/framework/composition.cpp
-                         src/framework/workspace.cpp
+                         src/framework/parts.cpp src/framework/workspace.cpp
 )
 
 dyng_add_module(

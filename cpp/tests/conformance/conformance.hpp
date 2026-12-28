@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * @file conformance.hpp
- * @brief The conformance kit (PLAN Section 8.2): checks C0-C12 for every registered algorithm,
+ * @brief The conformance kit (PLAN Section 8.2): checks C0-C14 for every registered algorithm,
  *        every backend of the build and every instantiated container type (graph or hypergraph),
  *        from the algorithm's test_traits (conformance/test_traits.hpp) and one line
  *
@@ -25,6 +25,11 @@
  * | C10 | dyng::update(res, g, b, r1, r2) equals each update alone on a copy of the graph, for every other registered algorithm on the same graph type |
  * | C11 | stale results are detected (a separate g.apply(), a result of another graph) |
  * | C12 | stream ordering on non-default streams (CUDA) |
+ * | C13 | the algorithm on 1, 2, 4 and 8 parts, on one card and on two, gives the result of one device after every batch (CUDA; algorithms whose traits have parts_run) |
+ * | C14 | the parts read nothing that they did not declare, that lies outside an array or that nobody sent, and the result is the same whatever new memory holds, at the algorithm's level (the same algorithms) |
+ *
+ * C15 is not in the suite: it builds an engine once per planted error of an exchange and wants C13 or
+ * C14 to fail (dyng_add_exchange_mutant, cpp/tests/CMakeLists.txt).
  *
  * The checks reach the container through container_traits<container_t> (containers.hpp: the
  * graph's; hypergraph_generators.hpp: the hypergraph's; ADR 0043): its properties and presets,
@@ -49,6 +54,8 @@
 #include "conformance/type_list.hpp"
 #include "core/budget_counters.hpp"
 #include "framework/budgets.hpp"
+#include "framework/parts.hpp"
+#include "framework/parts_support.hpp"
 #include "support/gtest_helpers.hpp"
 #include "support/test_seeds.hpp"
 
@@ -77,7 +84,9 @@
 #endif
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <optional>
 #include <random>
@@ -693,6 +702,277 @@ bool engines_agree(const std::vector<backend>& backends, engine other = engine::
     }
   }
   return compared;
+}
+
+// ---- C13 and C14: the algorithm on parts (framework/parts.hpp) ----
+
+/// Whether the traits run the algorithm on parts, for this container type (test_traits::parts_run).
+template <typename traits_t, typename graph_t, typename = void>
+struct has_parts_run : std::false_type {};
+/// @copydoc has_parts_run
+template <typename traits_t, typename graph_t>
+struct has_parts_run<traits_t, graph_t,
+                     std::void_t<decltype(sizeof(typename traits_t::template parts_run<graph_t>))>>
+    : std::true_type {};
+
+/// The placements of C13 and C14: 1, 2, 4 and 8 parts on the first card and, if parts can lie on a
+/// second one too, 2, 4 and 8 parts on both.
+inline std::vector<std::vector<int>> part_placements(int cards) {
+  std::vector<std::vector<int>> out = test::one_card_placements();
+  if (cards > 1) {
+    const auto on_two = test::two_card_placements();
+    out.insert(out.end(), on_two.begin(), on_two.end());
+  }
+  return out;
+}
+
+/// A case of C13 and C14 as one device runs it: the container before the batches, the batches, and
+/// the result after compute() ([0]) and after every batch.
+template <typename case_t>
+struct recorded_chain {
+  using traits = typename case_t::traits;          ///< the traits
+  using ct = axis<case_t>;                         ///< the container axis
+  using snapshot = typename traits::snapshot;      ///< a result on the host
+  using graph_type = typename case_t::graph_type;  ///< the container type
+
+  typename ct::model_type start;                     ///< the container before the batches
+  typename ct::properties_type props;                ///< its properties
+  std::vector<typename ct::generated_type> batches;  ///< three batches
+  std::vector<snapshot> results;                     ///< of one device
+  std::vector<snapshot> oracles;                     ///< test_traits::oracle_of, if there is one
+
+  /// Runs the case on the backend of this executable (cuda, or sequential in a host one).
+  recorded_chain(const typename ct::properties_type& p, size_class size, typename ct::mix_type mix,
+                 std::mt19937_64& rng)
+      : start(model_of<case_t>(size, rng)), props(p) {
+    typename ct::model_type model = start;
+    chain<case_t> one(resources_for<case_t>(test::suite_backends().at(0)), model, props);
+    record(one);
+    for (int step = 0; step < 3; ++step) {
+      batches.push_back(ct::random_batch(model, mix, rng, props));
+      ct::observe(model, batches.back(), one.step(ct::batch_of(batches.back())).batch);
+      record(one);
+    }
+  }
+
+ private:
+  void record(const chain<case_t>& one) {
+    results.push_back(one.take());
+    if constexpr (has_oracle_of<traits, graph_type>::value) {
+      oracles.push_back(traits::template oracle_of<graph_type>(one.res, *one.g));
+    }
+  }
+};
+
+/// visit(recorded_chain) for the cases of C4: every preset, the small and medium sizes and every
+/// batch mix that applies. Ends early when it returns false.
+template <typename case_t, typename visit_t>
+void for_each_recorded_chain(visit_t visit) {
+  using ct = axis<case_t>;
+  for (const auto& p : presets<case_t>()) {
+    SCOPED_TRACE(p.label);
+    for (const size_class size : {size_class::small, size_class::medium}) {
+      for (const auto mix : ct::mixes(kit_check::c4)) {
+        if (!ct::mix_applies(mix, p.props)) {
+          continue;
+        }
+        SCOPED_TRACE("size " + std::to_string(static_cast<int>(size)) + ", mix " +
+                     std::string(to_string(mix)));
+        std::mt19937_64 rng(13000 + static_cast<std::uint64_t>(size) * 17 +
+                            static_cast<std::uint64_t>(mix));
+        if (!visit(recorded_chain<case_t>(p.props, size, mix, rng))) {
+          return;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Runs a recorded chain on parts and asks right(run, step) after compute() (step 0) and after every
+ * batch. The first answer that is not a success, or an exception, is reported and ends the run.
+ * Returns whether there was none. The group of the run ends with this call, so one group is alive at
+ * a time.
+ */
+template <typename case_t, typename right_t>
+bool run_on_parts(const recorded_chain<case_t>& c, const std::vector<int>& devices,
+                  const detail::framework::part_options& options, right_t right) {
+  using ct = axis<case_t>;
+  using graph_t = typename case_t::graph_type;
+  SCOPED_TRACE("parts on " + test::placement_name(devices));
+  std::string after = "compute()";
+  try {
+    typename case_t::traits::template parts_run<graph_t> run(
+        devices, options, ct::build(c.start, resources::sequential(), c.props));
+    for (std::size_t step = 0; step < c.results.size(); ++step) {
+      if (step > 0) {
+        after = "batch " + std::to_string(step - 1);
+        if (options.poison != detail::framework::part_poison::off) {
+          run.poison_scratch();  // or the scratch of the last batch would pass for sent values
+        }
+        run.step(ct::batch_of(c.batches[step - 1]).view());
+      }
+      const ::testing::AssertionResult answer = right(run, step);
+      if (!answer) {
+        ADD_FAILURE() << "after " << after << ": " << answer.message();
+        return false;
+      }
+    }
+  } catch (const std::exception& e) {
+    ADD_FAILURE() << after << " failed on the parts: " << e.what();
+    return false;
+  }
+  return true;
+}
+
+/// Whether there is one set of counters per part, and none counts bytes for the part itself or for a
+/// part that does not exist.
+inline ::testing::AssertionResult counters_are_sane(
+    const std::vector<detail::framework::part_counters>& counters, std::size_t parts) {
+  if (counters.size() != parts) {
+    return ::testing::AssertionFailure() << counters.size() << " sets of counters";
+  }
+  for (std::size_t part = 0; part < parts; ++part) {
+    for (std::size_t to = 0; to < counters[part].bytes_to.size(); ++to) {
+      if (counters[part].bytes_to[to] != 0 && (to == part || to >= parts)) {
+        return ::testing::AssertionFailure()
+               << "part " << part << " of " << parts << " counts " << counters[part].bytes_to[to]
+               << " bytes for part " << to;
+      }
+    }
+  }
+  return ::testing::AssertionSuccess();
+}
+
+/**
+ * C13: after compute() and after each of three batches the result on parts equals the one of one
+ * device at the traits' level, and the independent oracle if the traits have one, for every
+ * placement and the cases of C4. The kernels run as in a release: unchecked, without poison. Returns
+ * whether something was compared; stops at the first failure. The kit's own test runs it with fakes
+ * (parts_agree_test.cpp).
+ */
+template <typename case_t>
+bool parts_agree(const std::vector<std::vector<int>>& placements) {
+  using traits = typename case_t::traits;
+  bool compared = false;
+  if constexpr (has_parts_run<traits, typename case_t::graph_type>::value) {
+    for_each_recorded_chain<case_t>([&](const recorded_chain<case_t>& c) {
+      for (const std::vector<int>& devices : placements) {
+        compared = true;
+        const auto right = [&](auto& run, std::size_t step) {
+          const typename traits::snapshot mine = run.take();
+          if (auto equal = same<traits>(c.results[step], mine); !equal) {
+            return equal << "\n(expected: the result of one device)";
+          }
+          if (!c.oracles.empty()) {
+            if (auto equal = same<traits>(c.oracles[step], mine); !equal) {
+              return equal << "\n(expected: the independent oracle)";
+            }
+          }
+          return counters_are_sane(run.counters(), devices.size());
+        };
+        if (!run_on_parts(c, devices, {}, right)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  } else {
+    (void)placements;
+  }
+  return compared;
+}
+
+/// Two results of the same run with other bytes in memory that nobody wrote. An algorithm that promises
+/// the same bits, or the same values, must give them. One that promises a tolerance may differ from run
+/// to run by itself, so its results only have to agree within it.
+template <typename traits_t>
+::testing::AssertionResult same_with_both_poisons(const typename traits_t::snapshot& with_pattern,
+                                                  const typename traits_t::snapshot& with_zeros) {
+  if constexpr (traits_t::level == determinism::tolerance) {
+    if (auto equal = same<traits_t>(with_pattern, with_zeros); !equal) {
+      return equal << "\n(expected: the result with the pattern; the results with the two poisons "
+                      "differ by more than the algorithm's tolerance)";
+    }
+  } else if (!(with_pattern == with_zeros)) {
+    return ::testing::AssertionFailure()
+           << "the result depends on memory that nobody wrote\n  with the pattern "
+           << ::testing::PrintToString(with_pattern) << "\n  with zeros "
+           << ::testing::PrintToString(with_zeros);
+  }
+  return ::testing::AssertionSuccess();
+}
+
+/**
+ * C14: the same runs with checked kernels, once with each poison, which also fills the scratch memory
+ * of the parts again before every batch. No access is refused, neither in a batch nor when the result
+ * is collected, and the results with the two poisons are the same (same_with_both_poisons()): one that
+ * differs depends on memory that nobody wrote. Returns whether something was compared; stops at the
+ * first failure.
+ */
+template <typename case_t>
+bool no_undeclared_reads(const std::vector<std::vector<int>>& placements) {
+  using traits = typename case_t::traits;
+  using detail::framework::part_poison;
+  bool compared = false;
+  if constexpr (has_parts_run<traits, typename case_t::graph_type>::value) {
+    for_each_recorded_chain<case_t>([&](const recorded_chain<case_t>& c) {
+      for (const std::vector<int>& devices : placements) {
+        compared = true;
+        std::vector<typename traits::snapshot> with_pattern;
+        for (const part_poison poison : {part_poison::pattern, part_poison::zero}) {
+          SCOPED_TRACE(poison == part_poison::zero ? "new memory holds zeros"
+                                                   : "new memory holds the pattern");
+          detail::framework::part_options options;
+          options.poison = poison;
+          options.checked = true;
+          const auto right = [&](auto& run, std::size_t step) {
+            // First the result, then the violations: take() may run checked kernels too, and after
+            // the last batch nobody would ask again.
+            typename traits::snapshot mine = run.take();
+            if (const auto refused = run.violations(); !refused.empty()) {
+              return ::testing::AssertionFailure() << "the first refused access of each part: "
+                                                   << ::testing::PrintToString(refused);
+            }
+            if (poison == part_poison::pattern) {
+              with_pattern.push_back(std::move(mine));
+              return ::testing::AssertionSuccess();
+            }
+            return same_with_both_poisons<traits>(with_pattern[step], mine);
+          };
+          if (!run_on_parts(c, devices, options, right)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+  } else {
+    (void)placements;
+  }
+  return compared;
+}
+
+/**
+ * The body of C13 and C14: `compare` is parts_agree or no_undeclared_reads. Skips with a reason if
+ * the traits have no parts_run, in a host executable and without a card. With
+ * DYNG_TEST_REQUIRE_TWO_GPUS=1 fewer than two cards are a failure. Also run by the kit's own test on
+ * an algorithm that has parts (parts_kit_test.cpp).
+ */
+template <typename case_t>
+void check_on_parts(bool (*compare)(const std::vector<std::vector<int>>&)) {
+  using traits = typename case_t::traits;
+  if (!has_parts_run<traits, typename case_t::graph_type>::value) {
+    GTEST_SKIP() << "no engine of " << traits::name
+                 << " runs on parts (its test_traits have no parts_run)";
+  }
+#if defined(DYNG_TEST_CUDA) && DYNG_TEST_CUDA
+  DYNG_NEED_CARDS(test::two_gpus_required() ? 2 : 1);
+  EXPECT_TRUE(compare(part_placements(test::usable_cards().count))) << "nothing was compared";
+#else
+  (void)compare;
+  GTEST_SKIP() << "CUDA only: runs in the gpu conformance executable of " << traits::name;
+#endif
 }
 
 }  // namespace kit_detail
@@ -1857,13 +2137,24 @@ TYPED_TEST_P(conformance, C12_NonDefaultStreamsOrderTheWork) {
 #endif
 }
 
+// C13: the algorithm on 1, 2, 4 and 8 parts gives the result of one device.
+TYPED_TEST_P(conformance, C13_PartsAgree) {
+  kit_detail::check_on_parts<TypeParam>(kit_detail::parts_agree<TypeParam>);
+}
+
+// C14: no part reads what it did not declare or what nobody sent.
+TYPED_TEST_P(conformance, C14_NoUndeclaredReads) {
+  kit_detail::check_on_parts<TypeParam>(kit_detail::no_undeclared_reads<TypeParam>);
+}
+
 REGISTER_TYPED_TEST_SUITE_P(conformance, C0_TheTraitsAgreeWithTheRegistry,
                             C1_AnEmptyBatchChangesNothing, C2_UpdateChainsEqualTheOracle,
                             C3_BackendsAgree, C4_EnginesAgree, C5_ABatchAndItsInverseCancel,
                             C6_RunsAreDeterministic, C7_InvalidInputIsRejectedOrCounted,
                             C8_TheAlgorithmPhaseStaysWithinItsBudget, C9_StatsAreSane,
                             C10_OneUpdateOfSeveralResultsEqualsSeparateUpdates,
-                            C11_StaleResultsAreDetected, C12_NonDefaultStreamsOrderTheWork);
+                            C11_StaleResultsAreDetected, C12_NonDefaultStreamsOrderTheWork,
+                            C13_PartsAgree, C14_NoUndeclaredReads);
 
 }  // namespace dyng::conformance
 

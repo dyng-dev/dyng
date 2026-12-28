@@ -603,10 +603,15 @@ def test_a_user_stream_orders_the_results(tree: Any) -> None:
     assert np.array_equal(cupy.asnumpy(x), ref)
 
 
+# Adds up the forward steps of the clock: an illegal memory access of any process can set clock64()
+# back to 0 in all kernels on the card, and clock64() - start is then negative for minutes.
 _SPIN = r"""
 extern "C" __global__ void spin(long long cycles) {
-  const long long start = clock64();
-  while (clock64() - start < cycles) {
+  long long last = clock64();
+  for (long long waited = 0; waited < cycles;) {
+    const long long now = clock64();
+    waited += now > last ? now - last : 0;
+    last = now;
   }
 }
 """

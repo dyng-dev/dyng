@@ -16,6 +16,13 @@
 #   gpu        ctest -L gpu: the CUDA tests
 #   cpu        ctest -L cpu in the same CUDA-enabled build (the default backend becomes cuda there,
 #              so the CPU suites are checked against a CUDA build too)
+#   two-gpu    code on several parts, on two cards (ADR 0131): ci/two_gpu.sh runs the tests with the
+#              labels gpu and parts again, now with GPU ${DYNG_TEST_GPU} and a second card visible:
+#              the memory, streams and views of the parts, conformance checks C13 and C14, and the
+#              builds with a broken exchange that these must reject (parts.mutation.*). Skipped, with
+#              the reason in the log, on a machine with one card, without peer access between two,
+#              or while another program computes on the second one. One test makes an illegal access
+#              on GPU ${DYNG_TEST_GPU}, which can reset clock64() for all programs on that card
 #   parity     the sssp golden corpus on the cuda backend with both engines (parity/compare.py
 #              --configs cuda,cuda-operators through the preset's dyng-compat-mosp, which runs the
 #              whole MOSP update, combined graph included): byte parity with MOSP-CUDA e220ee2 on
@@ -30,6 +37,8 @@
 #              tests (randomized suites with DYNG_TEST_SEEDS=2). Tests that make CUDA API calls
 #              fail on purpose (suite CudaApiErrors) run in a second pass without API-error
 #              reporting; every other test must be free of API errors as well as of memory errors.
+#              Three slow executables run as several processes side by side, with the same tests
+#              (ci/split_gtest.py)
 #   synccheck  compute-sanitizer --tool synccheck on the CUDA sssp suite (dyng_sssp_cuda_tests) and
 #              the CUDA mosp suite (dyng_mosp_cuda_tests, DYNG_TEST_SEEDS=2):
 #              no barrier errors, and every test must pass under the sanitizer's scheduling, which
@@ -170,7 +179,8 @@
 #              gate does not compile (skipped if clang-tidy is missing)
 #
 # Machine rules (the development machine is shared): the GPU tests run on GPU ${DYNG_TEST_GPU}
-# (default 1; GPU 0 is kept for performance runs), and every heavy step takes the SHARED lock
+# (default 1; GPU 0 is kept for performance runs, and only the step two-gpu uses it beside the test
+# GPU, for a few minutes), and every heavy step takes the SHARED lock
 # ${DYNG_PERF_LOCK} and runs niced, so no build or test overlaps a timing run (which takes the lock
 # exclusively). Set DYNG_PERF_LOCK= (empty) to run without the lock elsewhere.
 set -euo pipefail
@@ -320,6 +330,19 @@ if ! skipped cpu; then
   fi
 fi
 
+if ! skipped two-gpu; then
+  step "parts on both cards (GPU ${gpu} and a second one)"
+  # The one step that uses another card than ${gpu}: the script picks it, and it alone sets both
+  # visible. 77 is its status for "cannot run here"; a certificate does not take that for passed.
+  two_gpu_status=0
+  heavy ci/two_gpu.sh "${build_dir}" "${gpu}" || two_gpu_status=$?
+  case "${two_gpu_status}" in
+    0) record "two-gpu (parts on both cards, broken exchanges)" passed ;;
+    77) record "two-gpu (parts on both cards, broken exchanges)" skipped ;;
+    *) record "two-gpu (parts on both cards, broken exchanges)" FAILED ;;
+  esac
+fi
+
 if ! skipped parity; then
   step "golden corpus on cuda (GPU ${gpu})"
   compat="${build_dir}/tools/compat/dyng-compat-mosp"
@@ -358,7 +381,24 @@ if ! skipped memcheck; then
     for exe in "${executables[@]}"; do
       [ -n "${exe}" ] || continue
       echo "--- $(basename "${exe}")"
-      if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize "${sanitizer}" --tool memcheck \
+      # Three slow ones run as one process per suite, or per test where the suites have few tests;
+      # ci/split_gtest.py counts them. The suite HypergraphKitGenerators tests host code only: alone
+      # in a process it makes no CUDA call, which compute-sanitizer reports as an error. Not split:
+      # the kit of label_propagation, the slowest of all, and its checker. Measured, both gain nothing.
+      split=()
+      case "$(basename "${exe}")" in
+        dyng_triad_count_conformance_cuda_tests) split=(--by suite) ;;
+        dyng_hypergraph_kit_cuda_tests) split=(--by suite --join 'KitGenerators$') ;;
+        dyng_cbst_compact_large_tests) split=(--by test) ;;
+      esac
+      if [ "${#split[@]}" -gt 0 ]; then
+        if ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize python3 ci/split_gtest.py \
+          "${split[@]}" --exe "${exe}" --filter='-CudaApiErrors.*' \
+          --gtest-arg=--gtest_brief=1 -- "${sanitizer}" --tool memcheck --leak-check full \
+          --error-exitcode 1; then
+          memcheck_ok=0
+        fi
+      elif ! DYNG_TEST_SEEDS=2 DYNG_CBST_REDUCED=1 sanitize "${sanitizer}" --tool memcheck \
         --leak-check full --error-exitcode 1 "${exe}" --gtest_filter='-CudaApiErrors.*' \
         --gtest_brief=1; then
         memcheck_ok=0
@@ -506,7 +546,8 @@ if ! skipped cbst; then
   # compact() after every op of the small sets, and every preset without compactions, in
   # lockstep with the host model (M8a step 4; the policy lockstep of the M8a review).
   if [ -x "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests" ] &&
-    heavy "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests"; then
+    heavy python3 ci/split_gtest.py --by test \
+      --exe "${build_dir}/cpp/tests/dyng_cbst_compact_large_tests"; then
     record "cbst lockstep with the host model (compact after every op; every preset)" passed
   else
     record "cbst lockstep with the host model (compact after every op; every preset)" FAILED

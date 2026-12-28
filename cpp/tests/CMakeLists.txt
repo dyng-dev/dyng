@@ -2021,6 +2021,93 @@ if(DYNG_MUTATION_TESTS)
   endforeach()
 endif()
 
+# The parts of a run on several GPUs (framework/parts.hpp) and how their kernels reach each other's
+# memory (framework/part_access.cuh): on the host, and on cards with p = 1, 2, 4 and 8 parts. The
+# tests with parts on two cards skip if parts cannot lie on two of the visible ones, and fail then
+# with DYNG_TEST_REQUIRE_TWO_GPUS=1. part_access_probe.cu holds the pairs of kernels, through the unchecked
+# view and by hand, whose machine code is compared.
+dyng_add_test(
+  NAME dyng_parts_tests
+  SOURCES framework/parts_test.cpp
+  LABELS cpu parts
+)
+target_include_directories(dyng_parts_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+if(DYNG_ENABLE_CUDA)
+  dyng_add_test(
+    NAME dyng_parts_cuda_tests
+    SOURCES framework/parts_cuda_test.cu framework/part_access_probe.cu
+    LABELS gpu parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_cuda_tests)
+  # A small algorithm on parts, a BFS over a split graph that exists only here, against dynamic_bfs
+  # on one device and a BFS of the test. The conformance kit runs it too, further below.
+  if(TARGET dyng_dynamic_bfs)
+    dyng_add_test(
+      NAME dyng_split_bfs_cuda_tests
+      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
+      LABELS gpu parts
+      TEST_PREFIX cuda.
+    )
+    target_include_directories(dyng_split_bfs_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    dyng_set_cuda_options(dyng_split_bfs_cuda_tests)
+  endif()
+  # A kernel that reads the private memory of a part on another card must end in an illegal address.
+  # The error is final for the process, so this is a program of its own; and it is not one of the
+  # executables that dyng_add_test lists for memcheck, which would report the access. It runs alone:
+  # the error can also set clock64() back to 0 in the kernels of all processes on the card whose
+  # kernel made the access. That it runs alone holds for one ctest only, not for other programs.
+  add_executable(dyng_parts_private_memory framework/parts_private_memory.cu)
+  target_link_libraries(
+    dyng_parts_private_memory PRIVATE dyng::dyng dyng_test_support GTest::gtest
+  )
+  target_include_directories(dyng_parts_private_memory PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_warnings(dyng_parts_private_memory)
+  dyng_enable_sanitizers(dyng_parts_private_memory)
+  dyng_set_cuda_options(dyng_parts_private_memory)
+  add_test(NAME parts.private_memory_faults COMMAND dyng_parts_private_memory)
+  set_tests_properties(
+    parts.private_memory_faults
+    PROPERTIES LABELS "gpu;parts" SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT
+               "${DYNG_TEST_ENVIRONMENT}"
+  )
+endif()
+# The planted errors of the accessor: the host test built with one DYNG_MUTATION_PARTS_<NAME> each
+# must fail, and the control built the same way without one must pass. They run the suites of the
+# accessor (PartAccess*), whose arrays lie inside larger ones, so a missing check shows a wrong value
+# and does not crash. CTests parts.mutation.<name>, labels cpu;mutation;parts.
+if(DYNG_MUTATION_TESTS)
+  foreach(_name IN ITEMS access_control access_declaration_ignored access_range_ignored
+                         access_poison_ignored
+  )
+    set(_exe dyng_parts_mutant_${_name}_tests)
+    add_executable(${_exe} framework/parts_test.cpp)
+    target_link_libraries(
+      ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+    )
+    target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+    target_compile_features(${_exe} PRIVATE cxx_std_17)
+    set(_expect pass)
+    if(NOT _name STREQUAL "access_control")
+      set(_expect fail)
+      string(TOUPPER "${_name}" _define)
+      target_compile_definitions(${_exe} PRIVATE DYNG_MUTATION_PARTS_${_define}=1)
+    endif()
+    dyng_set_warnings(${_exe})
+    dyng_enable_sanitizers(${_exe})
+    add_test(NAME parts.mutation.${_name}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=parts.${_name} -DFILTER=PartAccess* -P
+                     "${CMAKE_CURRENT_SOURCE_DIR}/mutation/run_mutant.cmake"
+    )
+    set_tests_properties(
+      parts.mutation.${_name} PROPERTIES LABELS "cpu;mutation;parts" ENVIRONMENT
+                                         "${DYNG_TEST_ENVIRONMENT}"
+    )
+  endforeach()
+endif()
+
 # CUDA core (label gpu; each test skips when no device is visible). ci/gpu_local.sh runs them on
 # GPU 1 and under compute-sanitizer memcheck.
 if(DYNG_ENABLE_CUDA)
@@ -2258,6 +2345,7 @@ endif()
 dyng_add_test(
   NAME dyng_conformance_registry_tests
   SOURCES conformance/registry_test.cpp conformance/engines_agree_test.cpp
+          conformance/parts_agree_test.cpp
   LABELS cpu conformance
 )
 target_compile_definitions(dyng_conformance_registry_tests PRIVATE ${_dyng_algorithm_defines})
@@ -2316,6 +2404,121 @@ if(DYNG_MUTATION_TESTS)
   set_tests_properties(
     conformance.mutation.frontier_requested_ids
     PROPERTIES LABELS "cpu;mutation;conformance;hypergraph" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
+  )
+endif()
+
+# The kit's checks of code on several parts: C13 and C14 on the split BFS (framework/split_bfs.hpp),
+# and C15, the same tests on copies of it with one planted error each. The tests are compiled once,
+# into an object library.
+if(DYNG_ENABLE_CUDA AND TARGET dyng_dynamic_bfs)
+  add_library(dyng_parts_kit_objects OBJECT conformance/parts_kit_test.cpp)
+  target_link_libraries(
+    dyng_parts_kit_objects PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock
+  )
+  target_compile_features(dyng_parts_kit_objects PRIVATE cxx_std_17)
+  target_compile_definitions(dyng_parts_kit_objects PRIVATE DYNG_ALGORITHM_DYNAMIC_BFS=1
+                                                            DYNG_TEST_CUDA=1)
+  target_include_directories(dyng_parts_kit_objects PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_warnings(dyng_parts_kit_objects)
+  dyng_enable_sanitizers(dyng_parts_kit_objects)
+  dyng_set_cuda_options(dyng_parts_kit_objects)
+  dyng_add_test(
+    NAME dyng_parts_conformance_cuda_tests
+    SOURCES framework/split_bfs.cu $<TARGET_OBJECTS:dyng_parts_kit_objects>
+    LABELS gpu conformance parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_conformance_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_conformance_cuda_tests)
+endif()
+
+# dyng_add_exchange_mutant(NAME <name> SOURCES <files...> TESTS <object library>
+#                          [DEFINE <macro>] [FILTER <filter>] [SHARDS <n>])
+#
+# C15 of the conformance kit: builds an engine that runs on parts with one planted error of its
+# exchange, links it with C13 and C14 and adds the CTest parts.mutation.<name> (labels gpu, mutation,
+# parts), which passes if the tests ran to their end and one of them failed. A crash or a hang does not
+# count (mutation/run_exchange_mutant.cmake). Without DEFINE it is the control, the same build without
+# an error, and all tests must pass.
+#
+#   SOURCES  the files of the engine with the errors in it, compiled again for each error
+#   TESTS    an object library with C13 and C14 on this engine, compiled once for all of them
+#   DEFINE   the macro of the error, DYNG_MUTATION_PARTS_<NAME>
+#   FILTER   a GoogleTest filter: the tests that can find the error, if not all of them can run
+#   SHARDS   for a control: its tests as <n> CTests parts.mutation.<name>_<i>of<n>, which can run side by
+#            side. GoogleTest deals the tests out, so none is lost, and a CTest that gets none fails.
+#            (An error is found by one failed test of the whole suite, so its suite is not divided.)
+#
+# Every build, the control too, compiles SOURCES with DYNG_PARTS_TEST_DELAY=1. The engine then waits
+# at the points where an error in the order of an exchange would otherwise show by luck only, and
+# uses small inboxes and a short time limit. So an error and its control differ in one macro.
+# docs/developer/conformance.md says what the engine has to do for this. The executables are not in
+# gpu_test_executables.txt: they are wrong on purpose.
+function(dyng_add_exchange_mutant)
+  cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;TESTS;DEFINE;FILTER;SHARDS" "SOURCES")
+  if(NOT arg_NAME OR NOT arg_SOURCES OR NOT arg_TESTS)
+    message(FATAL_ERROR "dyng_add_exchange_mutant: NAME, SOURCES and TESTS are required")
+  endif()
+  if(arg_SHARDS AND arg_DEFINE)
+    message(FATAL_ERROR "dyng_add_exchange_mutant: SHARDS is for a control, not for an error")
+  endif()
+  set(_exe dyng_parts_exchange_mutant_${arg_NAME}_tests)
+  add_executable(${_exe} ${arg_SOURCES} $<TARGET_OBJECTS:${arg_TESTS}>)
+  target_link_libraries(
+    ${_exe} PRIVATE dyng::dyng dyng_test_support GTest::gtest GTest::gmock GTest::gtest_main
+  )
+  target_include_directories(${_exe} PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  target_compile_features(${_exe} PRIVATE cxx_std_17)
+  target_compile_definitions(${_exe} PRIVATE DYNG_PARTS_TEST_DELAY=1)
+  set(_expect pass)
+  if(arg_DEFINE)
+    set(_expect fail)
+    target_compile_definitions(${_exe} PRIVATE ${arg_DEFINE}=1)
+  endif()
+  dyng_set_warnings(${_exe})
+  dyng_enable_sanitizers(${_exe})
+  dyng_set_cuda_options(${_exe})
+  dyng_mutant_cuda_architectures(${_exe})
+  if(NOT arg_SHARDS)
+    set(arg_SHARDS 1)
+  endif()
+  math(EXPR _last "${arg_SHARDS} - 1")
+  foreach(_shard RANGE ${_last})
+    set(_test ${arg_NAME})
+    set(_environment ${DYNG_TEST_ENVIRONMENT})
+    if(arg_SHARDS GREATER 1)
+      math(EXPR _number "${_shard} + 1")
+      string(APPEND _test "_${_number}of${arg_SHARDS}")
+      list(APPEND _environment GTEST_TOTAL_SHARDS=${arg_SHARDS} GTEST_SHARD_INDEX=${_shard})
+    endif()
+    add_test(NAME parts.mutation.${_test}
+             COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:${_exe}> -DEXPECT=${_expect}
+                     -DNAME=parts.${_test} "-DFILTER=${arg_FILTER}" -P
+                     "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/mutation/run_exchange_mutant.cmake"
+    )
+    # The limit is for a build that hangs: it does not count as found, and its test fails.
+    set_tests_properties(
+      parts.mutation.${_test} PROPERTIES LABELS "gpu;mutation;parts" TIMEOUT 300 ENVIRONMENT
+                                         "${_environment}"
+    )
+  endforeach()
+endfunction()
+if(DYNG_MUTATION_TESTS AND TARGET dyng_parts_kit_objects)
+  set(_dyng_split_bfs_mutant SOURCES framework/split_bfs.cu TESTS dyng_parts_kit_objects)
+  # C13 and C14 for two graph types: the control runs all four to their end.
+  dyng_add_exchange_mutant(NAME control ${_dyng_split_bfs_mutant} SHARDS 4)
+  foreach(_name IN ITEMS missing_barrier early_clear lost_entry first_arc_not_sent)
+    string(TOUPPER "${_name}" _define)
+    dyng_add_exchange_mutant(
+      NAME ${_name} ${_dyng_split_bfs_mutant} DEFINE DYNG_MUTATION_PARTS_${_define}
+    )
+  endforeach()
+  # Only the checked kernels of C14 refuse this read. Those of C13 would do it, and with parts on two
+  # cards the hardware ends the process then (parts.private_memory_faults).
+  dyng_add_exchange_mutant(
+    NAME undeclared_read ${_dyng_split_bfs_mutant}
+    DEFINE DYNG_MUTATION_PARTS_UNDECLARED_READ
+    FILTER *C14*
   )
 endif()
 

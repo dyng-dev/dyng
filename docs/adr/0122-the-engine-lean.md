@@ -1,11 +1,11 @@
 # ADR 0122: The engine `lean`: one name, its refusals, its hooks and how it reads rows
 
-- **Status:** Proposed (2026-12-22). `dyng::engine::lean` joins a frozen enumeration and becomes a
-  public option of six algorithms, and names are the author's decision (GOVERNANCE.md, "Delegation
-  of technical ADRs"), so the merge of its pull request accepts it. So does item 9, how ADR 0024 is
-  read while the lean engines land: it concerns a protocol. The other items are technical. The
-  amendment of 2026-12-25 ("What the first lean engine showed", at the end) is proposed with the
-  pull request of that engine, and its merge accepts it.
+- **Status:** Accepted (2026-12-24, by the author's merge of pull request #30, `d0321c2`; GOVERNANCE.md,
+  approvals log). `dyng::engine::lean` joins a frozen enumeration and becomes a public option of six
+  algorithms, and names are the author's decision (GOVERNANCE.md, "Delegation of technical ADRs").
+  So is item 9, how ADR 0024 is read while the lean engines land: it concerns a protocol. The other
+  items are technical. The amendment of 2026-12-25 ("What the first lean engine showed", at the end) is
+  proposed with the pull request of that engine, and its merge accepts it.
 - **Date:** 2026-12-22 (amended 2026-12-25)
 - **Deciders:** S M Shovan (the name and item 9); the rest prepared by the AI assistant
 - **Builds on:** ADR 0017 (engine selection before any change), ADR 0026 (the engine choice and
