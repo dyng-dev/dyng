@@ -164,14 +164,14 @@ programs that worked before; they are the first two points of the next section.
 
 A kernel that spins for some milliseconds goes in front of every call, and in further runs in front
 of each device allocation of the call in turn, because a call may wait early and leave behind what it
-queues later. So nothing depends on how fast the device is (`cpp/tests/support/thread_end.hpp`).
-Three questions are asked: is the stream empty when the call returns; is it empty when the call
-throws, with every device allocation failing in turn; does the thread end. The first two look at the
-stream itself, because item 3 hides a missing wait from the third. "Empty" allows for marks that the
-device passes at once, such as the event of a workspace that was given back; a mark on another
-stream tells how long that takes when the device also works for other processes. A thread that has
-not ended after two minutes never will: the program then stops with a failure instead of blocking the
-suite.
+queues later (`cpp/tests/support/thread_end.hpp`). The Python test puts fills of a large array in
+front. So with the change no result depends on how fast the device is. Three questions are asked: is
+the stream empty when the call returns; is it empty when the call throws, with every device
+allocation failing in turn; does the thread end. The first two look at the stream itself, because
+item 3 hides a missing wait from the third. "Empty" allows for marks that the device passes at once,
+such as the event of a workspace that was given back; a mark on another stream tells how long that
+takes when the device also works for other processes. A thread that has not ended after two minutes
+never will: the program then stops with a failure instead of blocking the suite.
 
 - `CudaThreadEnd` (core): a buffer and a copy, an exception, an allocation that fails, the caller's
   own kernel behind the last call, the free of another thread's memory, an object of the thread that
@@ -191,6 +191,12 @@ process of its own; 73 fail. In 20 the thread does not end, in 8 the stream is s
 call returns, and in 45 when it throws. Every one of them ends by its own limit. The other cases are
 calls that had waited already, or that were finished by accident as described above, and the two
 about a stream of the caller and a device that was reset. With the change all 173 pass.
+
+The count of 73 can be one lower. `label_propagation::compute()` that stops after one iteration
+leaves a copy which comes after its last allocation and its last wait, where the tests cannot put a
+kernel in front. Whether the copy is still under way when the call returns depends on the device: in
+a debug build that ran alone, this case passed in 3 of 12 runs with the library from before.
+
 The six cases of the Python test all fail before the change, because the process does not end within
 its two minutes, and pass with it, also with a module that is built like the wheels.
 
@@ -221,6 +227,12 @@ for a refactoring. That is the price of the documented promise: a caller who wai
 as the second column does, pays most of it because the stream is asked twice. A thread that makes one
 call and ends takes 10 to 45 microseconds longer from its creation to its join (532 -> 549 for a
 batch of 100 on `slack_csr`). `copy()` of one element and `buffer` do not change beyond the noise.
+
+These times are from one build of each side. A later build of the change read about 5 % slower for
+`escher` without a line graph. That is the place of the code in the library, not the change: with
+1,040 unused bytes in front, the same machine code was as fast as the library from before, and the
+library from before, moved in the same way, was 4 to 7 % slower. Two builds can differ by this
+much there.
 
 A thread that used dynG only on a stream of the program pays more at its end, because CUDA makes its
 default stream there: 31 -> 61 microseconds from its last statement to the return of `join()`, against
