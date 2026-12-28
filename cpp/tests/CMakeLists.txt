@@ -1937,6 +1937,17 @@ if(DYNG_ENABLE_CUDA)
   target_include_directories(dyng_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_cuda_tests)
 
+  # The context of the device at the end of a thread (ADR 0133). The tests reset the device, so they are a
+  # program of their own.
+  dyng_add_test(
+    NAME dyng_thread_end_context_tests
+    SOURCES cuda/thread_end_context_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu core
+    LIBRARIES ${CMAKE_DL_LIBS}
+  )
+  target_include_directories(dyng_thread_end_context_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_thread_end_context_tests)
+
   # The end of a thread that used dynG from a library loaded with dlopen() (ADR 0133): the program links
   # GoogleTest only, and the module brings dynG.
   add_library(

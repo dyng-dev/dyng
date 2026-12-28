@@ -109,38 +109,62 @@ std::string cuda_error_message(cudaError_t status, const char* call, const char*
 /// It has no destructor, so it is valid as long as the thread runs.
 thread_local std::uint64_t thread_devices = 0;
 
+/// The context in which the calling thread first used a device without a primary context: one that
+/// the program made with the driver's interface. nullptr for almost every thread.
+thread_local void* thread_context = nullptr;
+
 constexpr std::uint64_t device_bit(int device) noexcept {
   return std::uint64_t{1} << std::min(device, 63);
 }
 
 /// Whether the calling thread is the first one of its process. Nothing waits at its end, which is
 /// the end of the process, where CUDA must not be called any more. The thread that called fork()
-/// is the first one of the child, and the child cannot use CUDA at all.
+/// is the first one of the child, and a child cannot use CUDA if its parent had used it before.
 bool is_first_thread() noexcept {
   return static_cast<pid_t>(::syscall(SYS_gettid)) == ::getpid();
 }
 
-/// Whether a device has a context (true if nobody can say). A wait on a device without one, after
-/// cudaDeviceReset(), would create it again. The runtime cannot tell, the driver can.
+/// A function of the driver, or nullptr if the runtime does not find it. The runtime can neither ask
+/// for a context nor wait without making one.
+void* driver_function(const char* name) noexcept {
+  void* function = nullptr;
+  cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
+#if CUDART_VERSION >= 12050
+  const cudaError_t status =
+      cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &found);
+#else
+  const cudaError_t status = cudaGetDriverEntryPoint(name, &function, cudaEnableDefault, &found);
+#endif
+  return status == cudaSuccess && found == cudaDriverEntryPointSuccess ? function : nullptr;
+}
+
+/// Whether a device has its primary context (true if nobody can say). A wait on a device without
+/// one, after cudaDeviceReset(), would create it again.
 bool has_context(int device) noexcept {
   using context_state = int (*)(int device, unsigned int* flags, int* active);
-  static const context_state query = []() noexcept -> context_state {
-    constexpr const char* name = "cuDevicePrimaryCtxGetState";
-    void* function = nullptr;
-    cudaDriverEntryPointQueryResult found = cudaDriverEntryPointSymbolNotFound;
-#if CUDART_VERSION >= 12050
-    const cudaError_t status =
-        cudaGetDriverEntryPointByVersion(name, &function, 12000, cudaEnableDefault, &found);
-#else
-    const cudaError_t status = cudaGetDriverEntryPoint(name, &function, cudaEnableDefault, &found);
-#endif
-    return status == cudaSuccess && found == cudaDriverEntryPointSuccess
-               ? reinterpret_cast<context_state>(function)
-               : nullptr;
-  }();
+  static const auto query =
+      reinterpret_cast<context_state>(driver_function("cuDevicePrimaryCtxGetState"));
   unsigned int flags = 0;
   int active = 1;
   return query == nullptr || query(device, &flags, &active) != 0 || active != 0;
+}
+
+/// The context that is current in the calling thread, or nullptr. It is not nullptr after a
+/// cudaDeviceReset(), and no call that succeeds tells such a context from a living one.
+void* current_context() noexcept {
+  using get_current = int (*)(void** context);
+  static const auto query = reinterpret_cast<get_current>(driver_function("cuCtxGetCurrent"));
+  void* context = nullptr;
+  return query != nullptr && query(&context) == 0 ? context : nullptr;
+}
+
+/// Waits for the per-thread default stream of the context that is current, and makes none.
+void wait_in_current_context() noexcept {
+  using synchronize = int (*)(cudaStream_t stream);
+  static const auto wait = reinterpret_cast<synchronize>(driver_function("cuStreamSynchronize"));
+  if (wait != nullptr) {
+    (void)wait(cudaStreamPerThread);
+  }
 }
 
 /// Runs when a thread ends that used a device: waits for its per-thread default stream on every
@@ -148,18 +172,25 @@ bool has_context(int device) noexcept {
 /// of a call, so it does not count as a host synchronization (invariant I9).
 void wait_at_thread_end(void* /*object*/) noexcept {
   const std::uint64_t used = std::exchange(thread_devices, 0);
+  void* const context = std::exchange(thread_context, nullptr);
   int count = 0;
   int before = -1;
   if (is_first_thread() || cudaGetDeviceCount(&count) != cudaSuccess ||
       cudaGetDevice(&before) != cudaSuccess) {
     return;
   }
+  // The current device first: a context of the program is current only until another device is.
+  if ((used & device_bit(before)) != 0) {
+    if (has_context(before)) {
+      (void)cudaStreamSynchronize(cudaStreamPerThread);
+    } else if (context != nullptr && context == current_context()) {
+      wait_in_current_context();
+    }
+  }
   int current = before;
   for (int device = 0; device < count; ++device) {
-    if ((used & device_bit(device)) == 0 || !has_context(device)) {
-      continue;
-    }
-    if (device != current && cudaSetDevice(device) != cudaSuccess) {
+    if (device == before || (used & device_bit(device)) == 0 || !has_context(device) ||
+        cudaSetDevice(device) != cudaSuccess) {
       continue;
     }
     current = device;
@@ -179,6 +210,9 @@ void guard_thread_end(int device) noexcept {
   }
   if (thread_devices == 0 && !is_first_thread() && __cxa_thread_atexit_impl != nullptr) {
     (void)__cxa_thread_atexit_impl(&wait_at_thread_end, nullptr, &__dso_handle);
+  }
+  if (!has_context(device)) {
+    thread_context = current_context();
   }
   thread_devices |= bit;
 }
