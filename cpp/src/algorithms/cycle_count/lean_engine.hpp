@@ -136,7 +136,8 @@ struct cycle_count_lean_counters {
 /**
  * @brief The host synchronizations of an update that needs every step once: one scan whose hits fit
  *        the buffer, pairs that fit one chunk, and tables that fit their array. What an update
- *        repeats or splits comes on top (cycle_count_lean_counters::extra_syncs).
+ *        repeats or splits comes on top, and so does the wait for `host_pairs` or `host_cuts` when
+ *        a larger array replaces it (cycle_count_lean_counters::extra_syncs).
  *
  * | Bound | Lists | Plan | Hits | Pairs or elements | Behind the pairs | Histograms | Together |
  * |---|---|---|---|---|---|---|---|

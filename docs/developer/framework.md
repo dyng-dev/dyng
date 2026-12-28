@@ -522,12 +522,13 @@ each near-far round and after the unpack; stated after the phase, when the count
 no set semantics, the item counts of the delete phase on G_t and of the insert phase on G_{t+1},
 and the histogram copy). The lean engine of cycle_count has 2, 6, 8 and 6 for the bounds 2, 3, 4
 and 5 (`cycle_count_lean_host_syncs()` says for what), plus one for each scan that is repeated
-and what each further group of sources, chunk of pairs or part of a table takes; the run counts
-these and the budget is stated after the phase. Before the half before the commit was measured
-(M3 review), cycle_count's budget was 2 and covered the insert phase only. The tutorial
-algorithms (0.2) synchronize only in `exec.read()` on cuda: `dynamic_bfs` `invalidation_rounds +
-iterations + 3` (each invalidation pass, the seed, each loop round, two in finalize; stated after
-the phase), `triangle_delta` at most 2 (one per count).
+and what each further group of sources, chunk of pairs or part of a table takes. An array of pinned
+memory that a larger one replaces is a wait too, because its release waits for the stream. The run
+counts all of these, and the budget is stated after the phase. Before the half before the commit
+was measured (M3 review), cycle_count's budget was 2 and covered the insert phase only. The
+tutorial algorithms (0.2) synchronize only in `exec.read()` on cuda: `dynamic_bfs`
+`invalidation_rounds + iterations + 3` (each invalidation pass, the seed, each loop round, two in
+finalize; stated after the phase), `triangle_delta` at most 2 (one per count).
 
 These are not counted: a user-installed memory resource, `std::vector` growth of the host engines
 (the conformance executables count host allocations too: `cpp/tests/conformance/

@@ -379,11 +379,17 @@ const unsigned long long* read_back_each(const resources& res,
 }
 
 /// Copy a whole array of the device to the host (synchronizes the stream). Only a division of the
-/// work that depends on every change needs it.
+/// work that depends on every change needs it, so the fixed number of the bound has none of its
+/// waits: the one for the copy, and one more if a smaller array of an earlier call is replaced.
 const unsigned long long* read_array(const resources& res, const unsigned long long* values,
-                                     const std::size_t count, buffer<unsigned long long>& host) {
+                                     const std::size_t count, buffer<unsigned long long>& host,
+                                     cycle_count_lean_counters& counters) {
   if (host.size() < count) {
     note_reservation();  // a deliberate growth of a reusable array (I9)
+#if !defined(DYNG_MUTATION_CUDA_LEAN_RELEASE_NOT_COUNTED)
+    // Pinned memory waits for the stream before it is freed, and the budget counts that too.
+    counters.extra_syncs += host.size() > 0 ? 1 : 0;
+#endif
     host = buffer<unsigned long long>();
     host = buffer<unsigned long long>(count + count / 2, res.stream(),
                                       resources_access::staging_memory(res), res.device());
@@ -392,6 +398,7 @@ const unsigned long long* read_array(const resources& res, const unsigned long l
                                 cudaMemcpyDeviceToHost, native(res)));
   DYNG_CUDA_TRY(cudaStreamSynchronize(native(res)));
   note_host_sync();  // the update's budget (I9) counts it
+  ++counters.extra_syncs;
   return host.data();
 }
 
@@ -871,8 +878,7 @@ void count_in_split_tables(const resources& res, const sides_t& sides,
       res, rows,
       lean_cut_tables{ws.first_hops.data() + 2 * std::size_t{chunk.first}, first_pair,
                       ws.table_sizes.data(), ws.second_hops.data(), ws.probes.data(), device});
-  const unsigned long long* cuts = read_array(res, device, 3 * rows, ws.host_cuts);
-  ++update.counters.extra_syncs;
+  const unsigned long long* cuts = read_array(res, device, 3 * rows, ws.host_cuts, update.counters);
   const std::uint64_t table_slots = update.knobs.table_slots;
   const auto range_of = [cuts](const std::size_t from, const std::size_t to) {
     lean_table_range range;
@@ -1006,8 +1012,7 @@ void count_from_both_sides(const resources& res, const pass_t& pass,
     return;
   }
   const unsigned long long* begins =
-      read_array(res, first_hops, std::size_t{groups} + 1, ws.host_pairs);
-  ++update.counters.extra_syncs;
+      read_array(res, first_hops, std::size_t{groups} + 1, ws.host_pairs, update.counters);
   const auto begin_of = [begins](const std::uint32_t w) { return begins[2 * std::size_t{w}]; };
   for (std::uint32_t from = 0; from < changes;) {
     std::uint32_t to = from + 1;
