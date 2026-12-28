@@ -1940,6 +1940,16 @@ if(DYNG_ENABLE_CUDA)
   )
   target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_parts_cuda_tests)
+  # What a group waits for when one of its own steps fails (ADR 0133). This program compiles
+  # framework/parts.cpp itself, with calls that a test can let fail.
+  dyng_add_test(
+    NAME dyng_parts_failures_tests
+    SOURCES framework/parts_failures_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_failures_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_failures_tests)
   # A small algorithm on parts, a BFS over a split graph that exists only here, against dynamic_bfs
   # on one device and a BFS of the test. The conformance kit runs it too, further below.
   if(TARGET dyng_dynamic_bfs)
