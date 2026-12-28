@@ -75,8 +75,10 @@ that memory came from a pool. They wait on purpose now.
    copy. The commit of a hypergraph also orders the work on the hypergraph's own stream first, so
    that the wait covers both streams when they differ. In a run on several parts (ADR 0131) every
    part has a stream of its own, so there the guard is `drain_parts_on_exception`
-   (`framework/parts.hpp`), which waits for all of them. The calls of a group of parts use it, and an
-   engine on parts has to.
+   (`framework/parts.hpp`), which waits for all of them. The constructor of a group of parts,
+   `trim_memory()` and `reset_reports()` use it, and an engine on parts has to. `make_array()` waits
+   itself, for the parts that get a piece. An `own` array waits for nothing, as `buffer` does, also
+   when it cannot be made; there the guard of the engine waits.
 3. **A thread that ends waits, whatever it did.** Items 1 and 2 are not enough. Some functions are
    `@async` by design (`buffer`, `copy()`, `to_space()`, `batch_reader::next()`), and rule 1 of the
    hang is about the past: once a thread has used dynG, the caller's own later work on the
@@ -191,6 +193,10 @@ never will: the program then stops with a failure instead of blocking the suite.
   all algorithms, with their early ends.
 - `PartsOnCards`, `PartsOnTwoCards` and `SplitBfsCasesOnOneCard`: an exception waits for the streams
   of all parts, and a host thread ends while its parts still work.
+- `PartsThatFailOnCards` and `PartsThatFailOnTwoCards`: the constructor of a group of parts,
+  `trim_memory()` and `reset_reports()` when one of their steps fails. These steps fail only if the CUDA
+  runtime reports an error, which a test cannot ask for. So the program of these tests compiles
+  `framework/parts.cpp` itself, with calls that a test can let fail.
 - `python/tests/test_threads_cuda.py`: `threading.Thread`, a pool that is shut down and one that the
   interpreter ends, in a process of its own with a time limit.
 
