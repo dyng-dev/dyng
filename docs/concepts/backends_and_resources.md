@@ -66,17 +66,35 @@ What a thread may rely on:
 - **A synchronous call has finished when it returns, and also when it throws.** Nothing that the
   call put on the device is under way then, on the stream of the caller or on that of the
   container.
-- **A thread that used dynG may end at any time.** When it ends it waits for the work on its default
-  stream, on every device that it used through dynG: work of asynchronous functions such as `copy()`
-  and `buffer`, and the program's own work on that stream. It does not wait for streams that the
-  program created. The wait matters: with some NVIDIA drivers (590 is one) a thread that ends with
-  work under way on its default stream, and that has used a CUDA memory pool there, never ends, and
-  `join()` waits for ever.
-- **Pools of threads need nothing special**, and neither do Python's `threading`,
-  `concurrent.futures` and `asyncio.to_thread`.
+- **A thread that used dynG may end while its work is under way.** When it ends it waits for the
+  work on its default stream, on every device that it used through dynG: work of asynchronous
+  functions such as `copy()` and `buffer`, and the program's own work on that stream. It does not
+  wait for streams that the program created. The wait matters: with some NVIDIA drivers (590 is one)
+  a thread that ends with work under way on its default stream, and that has used a CUDA memory pool
+  there, never ends, and `join()` waits for ever.
+- **Pools of threads need nothing special** if they are shut down before `main()` returns, and
+  neither do Python's `threading`, `concurrent.futures` and `asyncio.to_thread`.
 
-Three limits: after an error that makes the device unusable (an illegal address in a kernel of the
-program) only `cudaDeviceReset()` helps; the first thread of the process does not wait at its end,
-which is the end of the process; and a child of `fork()` cannot use CUDA at all. In dynG 0.4.0 and
-earlier a thread does not wait by itself: call `resources::synchronize()` as the last thing in every
-thread or task that used the device (ADR 0133).
+What a program has to look after:
+
+- **Nothing on the default stream of such a thread may wait for something that happens only after
+  the thread has ended**, such as a host function (`cudaLaunchHostFunc()`) that waits for a flag
+  which another thread sets after `join()`. The thread would wait for it, and so for itself. This
+  holds also if dynG itself used only another stream in that thread.
+- **Threads are joined before `main()` returns**, or by a static object that is made after the first
+  use of dynG. A static object that is older is destroyed when CUDA has shut down already, and then
+  no wait is possible. The first thread of the process does not wait at its end, which is the end of
+  the process.
+- **The static initialization of a library that is loaded with `dlopen()` must not wait for a thread
+  that uses dynG.** `dlopen()` holds a lock that the thread needs, as it does for every C++
+  `thread_local` object with a destructor.
+- **After an error that makes the device unusable** (an illegal address in a kernel of the program)
+  only `cudaDeviceReset()` helps.
+- **A child of `fork()`** cannot use CUDA at all if its parent had used it before.
+
+The wait is for the default stream even if the thread used only streams of the program. CUDA makes
+the default stream of a thread when somebody names it first, so such a thread gets one at its end;
+that takes about 30 microseconds and some device memory (ADR 0133).
+
+In dynG 0.4.0 and earlier a thread does not wait by itself: call `resources::synchronize()` as the
+last thing in every thread or task that used the device.

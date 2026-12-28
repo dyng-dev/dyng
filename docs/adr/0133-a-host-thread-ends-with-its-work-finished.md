@@ -95,25 +95,46 @@ the program's libstdc++ was built to know it. We measured the object as well:
 
 The rest of the design follows from what happens at the end of threads and processes:
 
-- **What a thread remembers** is one 64-bit word, a bit for each device it used. It has no
-  destructor, so it can be used as long as the thread runs. After a thread's first use of a device
-  the cost of a call is one test of that word.
+- **What a thread remembers** is one 64-bit word, a bit for each device it used, and one pointer to a
+  context that is almost always null. They have no destructor, so they can be used as long as the
+  thread runs. After a thread's first use of a device the cost of a call is one test of the word.
 - **The first thread of the process does nothing.** It never hung, its end is the end of the
   process, and CUDA must not be called after `main()`. The same test, `gettid() == getpid()`,
-  covers `fork()`: the thread that forked is the first one of the child, and the child cannot use
-  CUDA.
-- **No context is made.** After `cudaDeviceReset()` a wait would create the context again; the
-  driver is asked first (`cuDevicePrimaryCtxGetState`).
+  covers `fork()`: the thread that forked is the first one of the child, and a child cannot use
+  CUDA if its parent had used it before.
+- **No context is made.** After `cudaDeviceReset()` a wait of the runtime would create the context
+  again, so the driver is asked first whether the device has one (`cuDevicePrimaryCtxGetState`). A
+  program can also work without this context, in one that it made with the driver's interface. The
+  thread notes that when it first uses the device, and at its end it waits through the driver
+  (`cuStreamSynchronize`) if the same context is still current.
 - **It never throws.** Errors of the wait are ignored, because nobody is left who could act on
-  them. The device that was current is current again afterwards.
+  them. The device that was current is current again afterwards, unless that would make a context.
 - **It is not a host synchronization of a call** and is not counted as one (invariant I9).
-- The library still creates no stream and sets no environment variable.
+- **The wait is for the default stream, whatever stream the calls used.** `scoped_device` knows the
+  device of a call but not its stream, and the program's own later work can be on the default stream.
+  dynG still creates no stream itself and sets no environment variable, but CUDA makes the default
+  stream of a thread when somebody names it first. A thread that used dynG only on streams of the
+  program therefore gets one at its end ("Cost").
 
-**What a thread may rely on** is in "Backends and resources" of the documentation. In short: a
-thread that used dynG may end at any time.
+**What a thread may rely on** is in "Backends and resources" of the documentation. In short: while
+the program runs, a thread that used dynG may end with work under way. Two things change for
+programs that worked before; they are the first two points of the next section.
 
 ## What is not covered
 
+- **Work that waits for something which happens only after the thread has ended**, such as a host
+  function on the default stream (`cudaLaunchHostFunc()`) that waits for a flag which another thread
+  sets after `join()`. The thread waits for this work now, and so for itself; it does not matter on
+  which stream it used dynG. **This is new:** without the wait such a thread ended in all our runs.
+- **The static initialization of a library that `dlopen()` loads, if it joins a thread that uses
+  dynG for the first time.** `dlopen()` holds a lock of the loader, and glibc's function needs the
+  same lock to keep the library loaded, so each waits for the other. **This is new**, too: before,
+  such a library was loaded. A C++ `thread_local` object with a destructor in that thread has the
+  same effect, without dynG and without CUDA.
+- **Threads that are joined after `main()` has returned**, by a static object of the program that is
+  older than the first use of CUDA. CUDA has shut down by then and refuses every wait, so the thread
+  hangs if work is under way. A static object that was made after the first use of dynG is destroyed
+  before that, and its threads end.
 - **A sticky error of the device** (an illegal address, for example). Every later call returns the
   error at once, the wait as well, and the thread hangs as before. `cudaDeviceReset()` in the thread
   helps.
@@ -124,13 +145,19 @@ thread that used dynG may end at any time.
   the wheels' toolchain has it. Such a libstdc++ destroys the program's `thread_local` objects
   during the driver's clean-up, too late for any wait, also when they use dynG. The tests of
   `CudaThreadEnd` that have no such object pass with it.
+- **Work from the destructor of a pthread key** (`pthread_key_create()`), also when it uses dynG
+  there. The C library runs these destructors after the functions that are registered with
+  `__cxa_thread_atexit_impl`, so no wait follows.
+- **A second context of a device.** Where the program makes contexts with the driver's interface, the
+  thread waits in the one that is current when it ends, not in one that it left before. If the
+  device has no primary context at that time, the thread must also have been in this context when it
+  first used the device through dynG.
 - **A thread that uses CUDA but never dynG.** That is the program's own.
-- **The end of a thread in a child of `fork()`.** dynG does nothing there, but the driver's clean-up
-  can hang in the child if work was under way at `fork()`. A child leaves with `_exit()` or
-  `exec()`, as usual for a program that uses CUDA.
+- **The end of the thread that called `fork()`, in the child.** dynG does nothing there, but the
+  driver's clean-up can hang in the child: if work was under way at `fork()`, or, where the parent
+  had not used CUDA yet, if the child has used it itself. A child leaves with `_exit()` or `exec()`,
+  as usual for a program that uses CUDA.
 - **A first thread that ends before the process**, with `pthread_exit()` in `main()`.
-- **A host function on the stream that waits for the end of this very thread.** It would wait for
-  itself now. Without the guard such a program hangs with this driver, too.
 - **A C library without `__cxa_thread_atexit_impl`**: items 1 and 2 hold, item 3 does nothing.
 
 ## Tests
@@ -148,18 +175,22 @@ suite.
 
 - `CudaThreadEnd` (core): a buffer and a copy, an exception, an allocation that fails, the caller's
   own kernel behind the last call, the free of another thread's memory, an object of the thread that
-  uses dynG at its end, two devices, a stream of the caller (which is not waited for), many threads
-  at once, a forked child.
+  uses dynG at its end, a stream of the caller (which is not waited for), many threads at once, a
+  forked child.
+- `CudaThreadEndDevices`: work under way on two devices, and the device that is current afterwards.
+  They need two cards and have the labels of the tests that are run with two.
+- `CudaThreadEndContext`: a context of the program, and a device that was reset.
+- `CudaThreadEndDlopen`: dynG in a library that is closed before or after the end of the thread.
 - `GraphThreads`, `HypergraphThreads` and `AlgorithmThreads`: every call of the containers and of
   all algorithms, with their early ends.
 - `python/tests/test_threads_cuda.py`: `threading.Thread`, a pool that is shut down and one that the
   interpreter ends, in a process of its own with a time limit.
 
-**The same C++ tests with the library from before the change.** They are 170 cases, each run in a
-process of its own; 71 fail. In 18 the thread does not end, in 8 the stream is still busy when the
+**The same C++ tests with the library from before the change.** They are 173 cases, each run in a
+process of its own; 73 fail. In 20 the thread does not end, in 8 the stream is still busy when the
 call returns, and in 45 when it throws. Every one of them ends by its own limit. The other cases are
-calls that had waited already, or that were finished by accident as described above, and the one
-about a stream of the caller. With the change all 170 pass.
+calls that had waited already, or that were finished by accident as described above, and the two
+about a stream of the caller and a device that was reset. With the change all 173 pass.
 The six cases of the Python test all fail before the change, because the process does not end within
 its two minutes, and pass with it, also with a module that is built like the wheels.
 
@@ -179,7 +210,11 @@ sizes gives the times after the change.
 | `slack_csr`, 10,000 | 2,814 -> 2,778 (0.99) | 2,818 -> 2,780 (0.99) |
 | `slack_csr` with a line graph, 10 to 10,000 | 303 to 4,061 (1.00) | 304 to 4,062 (1.00) |
 | `escher`, 10 to 10,000 | 559 to 4,393 (1.00 to 1.01) | 560 to 4,394 (1.00 to 1.01) |
-| `escher` with a line graph, 10 to 10,000 | 1,169 to 5,484 (1.00 to 1.03) | 1,171 to 5,485 (1.00 to 1.03) |
+| `escher` with a line graph, 10 to 10,000 | 1,115 to 5,484 (1.00 to 1.01) | 1,116 to 5,485 (1.00 to 1.01) |
+
+In the last row 10 and 100 changes were read with 102 rounds, because the first interval of the ratio
+for 10 changes was 5 % wide. The intervals for 10,000 changes on `slack_csr` are wide as well (0.94 to
+1.02, and 0.98 to 1.02 with a line graph); a wait of a few microseconds cannot show there.
 
 So the wait costs one to four microseconds in a call, and the first two rows are past the bar of 2 %
 for a refactoring. That is the price of the documented promise: a caller who waits after the call,
@@ -187,9 +222,18 @@ as the second column does, pays most of it because the stream is asked twice. A 
 call and ends takes 10 to 45 microseconds longer from its creation to its join (532 -> 549 for a
 batch of 100 on `slack_csr`). `copy()` of one element and `buffer` do not change beyond the noise.
 
-**The update regions of ADR 0024** that run changed code were read before against after the change
-with its full protocol: 34 rounds in 17 heap layouts on an RTX A5000, and 102 rounds, which then
-count, where the interval of the first reading was wider than 3 %.
+A thread that used dynG only on a stream of the program pays more at its end, because CUDA makes its
+default stream there: 31 -> 61 microseconds from its last statement to the return of `join()`, against
+41 -> 45 for a thread on the default stream (medians of six readings with 300 threads each). The
+streams take device memory: 10 MiB for 64 threads that lived at the same time, still in use after
+their end, and none before the change. The alternative was to mark a thread only where a call names
+the default stream. That would touch every place that makes a device current, a place that is
+forgotten would bring the hang back, and the program's own work on the default stream would not be
+covered. We chose the simpler rule.
+
+**The cuda update regions of ADR 0024** that run changed code were read before against after the
+change with its full protocol: 34 rounds in 17 heap layouts on an RTX A5000, and 102 rounds, which
+then count, where the interval of the first reading was wider than 3 %.
 
 | Regions | Ratio of medians |
 |---|---|
@@ -204,7 +248,9 @@ count, where the interval of the first reading was wider than 3 %.
 
 None is slower than the bar of 2 % allows. The batches have 10,000 changes or more, so a wait of a
 few microseconds does not show. No region calls `apply()` on `slack_csr` with a small batch; that
-cost is in the first table only.
+cost is in the first table only. The host backends were not timed: the same functions run there, but
+all they gain is the guard for exceptions, which stores the stream of the handle and asks twice how
+many exceptions are under way.
 
 Two readings need a word:
 
@@ -222,6 +268,7 @@ Two readings need a word:
 
 - A new `@sync` call that puts work on the device starts with `drain_on_exception` and ends with a
   wait, unless its last work was waited for already. `AlgorithmThreads` runs the calls of every
-  algorithm in the build; a new algorithm adds its own there.
+  algorithm in the build. A new algorithm adds its own there, and a test fails if one with a cuda
+  backend is missing ("Add an algorithm" in the documentation).
 - Programs on 0.4.0 can call `resources::synchronize()` (Python: `Resources.synchronize()`) as the
   last thing in every thread that used the device, and in every task of a pool.
