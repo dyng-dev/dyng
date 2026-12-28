@@ -9,8 +9,8 @@ its end. Every program here runs in a process of its own with a time limit, beca
 hangs in the driver cannot be stopped. Every thread takes memory from the pool itself, because only
 such a thread was at risk. In front of its last call, and again at its end, it puts fills of a large
 array on its stream, through the driver's own interface. They take the device some milliseconds, so
-no test depends on luck. (A host function that sleeps would be simpler, but a thread that has put
-one on its stream ends with every version.)
+with the wait no test depends on luck. (A host function that sleeps would be simpler, but a thread
+that has put one on its stream ends with every version.)
 """
 
 from __future__ import annotations

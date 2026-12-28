@@ -135,6 +135,9 @@ programs that worked before; they are the first two points of the next section.
   older than the first use of CUDA. CUDA has shut down by then and refuses every wait, so the thread
   hangs if work is under way. A static object that was made after the first use of dynG is destroyed
   before that, and its threads end.
+- **Detached threads that are ending while `main()` returns.** CUDA shuts down at the same time. With
+  the change 24 of 80 runs of a program with eight such threads hung or crashed. So did 29 of 80 runs
+  of a program without dynG whose threads wait for their stream themselves, so a wait does not help.
 - **A sticky error of the device** (an illegal address, for example). Every later call returns the
   error at once, the wait as well, and the thread hangs as before. `cudaDeviceReset()` in the thread
   helps.
@@ -187,18 +190,28 @@ never will: the program then stops with a failure instead of blocking the suite.
   interpreter ends, in a process of its own with a time limit.
 
 **The same C++ tests with the library from before the change.** They are 173 cases, each run in a
-process of its own; 73 fail. In 20 the thread does not end, in 8 the stream is still busy when the
-call returns, and in 45 when it throws. Every one of them ends by its own limit. The other cases are
-calls that had waited already, or that were finished by accident as described above, and the two
-about a stream of the caller and a device that was reset. With the change all 173 pass.
+process of its own; 70 to 73 fail. In one run it was 73: in 20 the thread did not end, in 8 the
+stream was still busy when the call returned, and in 45 when it threw. Every one of them ended by its
+own limit. The other cases are calls that had waited already, or that were finished by accident as
+described above, and the two about a stream of the caller and a device that was reset. With the
+change all 173 pass.
 
-The count of 73 can be one lower. `label_propagation::compute()` that stops after one iteration
-leaves a copy which comes after its last allocation and its last wait, where the tests cannot put a
-kernel in front. Whether the copy is still under way when the call returns depends on the device: in
-a debug build that ran alone, this case passed in 3 of 12 runs with the library from before.
+Seven more runs, with debug and release builds, gave 70, 72, 72, 72, 73, 73 and 73. In all of them
+the same 68 cases fail; five can pass with the library from before:
 
-The six cases of the Python test all fail before the change, because the process does not end within
-its two minutes, and pass with it, also with a module that is built like the wheels.
+- `AlgorithmThreads.ACallIsFinishedWhenItReturns` for `label_propagation_compute_1_round`,
+  `label_propagation_compute_1_round_error` and `hyper_sssp_operators_update_beyond_its_budget`;
+- `AlgorithmThreads.AThreadEndsAfterItsCall` for `sssp_from_arrays_of_no_tree`;
+- `CudaThreadEnd.InAForkedChildDoesNothing`, which passed in 4 of 27 runs.
+
+We looked for the reason in the first of them only. `label_propagation::compute()` that stops after
+one iteration leaves a copy which comes after its last allocation and its last wait, where the tests
+cannot put a kernel in front. Whether the copy is still under way when the call returns depends on
+the device: in a debug build that ran alone, this case passed in 3 of 12 runs.
+
+Of the six cases of the Python test five always fail before the change, because the process does not
+end within its time limit. The sixth, a pool on `escher` storage that the interpreter ends, failed in
+6 of 9 runs. With the change all six pass, also with a module that is built like the wheels.
 
 ## Cost
 
