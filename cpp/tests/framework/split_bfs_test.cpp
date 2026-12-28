@@ -14,6 +14,7 @@
 
 #include "framework/parts_support.hpp"
 #include "support/test_seeds.hpp"
+#include "support/thread_end.hpp"
 
 #include <dyng/core/copy.hpp>
 #include <dyng/core/error.hpp>
@@ -705,13 +706,15 @@ class refusing_resource {
 
 /// Runs a chain once for every allocation of its first batch in the memory of one part. That
 /// allocation fails, and then the same batch and the ones after it are given to the engine again. It
-/// may refuse them; it must not return a wrong result.
+/// may refuse them; it must not return a wrong result. The update that fails has waited for all parts
+/// when it throws, also for the kernels that spin in front of it.
 void expect_no_silent_error_after_a_refused_allocation(const chain& c, int part) {
   part_group group(dyng::resources::cuda(), {0, 0});
   dyng::resources handle = group.res(part);  // shares its memory resource with the group's
   const dyng::memory_resource_ref original = handle.memory();
   refusing_resource refusing(original);
   handle.set_memory_resource(refusing);
+  const auto native = [&](int p) { return static_cast<cudaStream_t>(group.res(p).stream().get()); };
   bool refused = true;
   for (int at = 1; refused; ++at) {
     SCOPED_TRACE("allocation " + std::to_string(at) + " of part " + std::to_string(part));
@@ -724,12 +727,18 @@ void expect_no_silent_error_after_a_refused_allocation(const chain& c, int part)
     };
     update(0);
     ASSERT_EQ(engine.levels(), c.states[0].levels);
+    for (int p = 0; p < group.num_parts(); ++p) {
+      dyng::test::queue_spin(native(p));
+    }
     refusing.refuse(at);
     refused = false;
     try {
       update(1);
     } catch (const dyng::out_of_memory_error&) {
       refused = true;
+      for (int p = 0; p < group.num_parts(); ++p) {
+        EXPECT_TRUE(dyng::test::is_finished(native(p))) << "work of part " << p << " is under way";
+      }
     }
     refusing.refuse(0);
     for (std::size_t step = refused ? 1 : 2; step < c.states.size(); ++step) {

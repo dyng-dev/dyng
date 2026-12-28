@@ -411,6 +411,7 @@ struct part_group::group_state {
 
 part_group::part_group(const resources& base, std::vector<int> devices, part_options options)
     : state_(std::make_unique<group_state>()) {
+  const drain_parts_on_exception drain(*this);  // the fills and resets of the first parts
   state_->blocks = part_blocks(base, devices);  // every refusal
   state_->devices = std::move(devices);
   state_->options = options;
@@ -535,6 +536,7 @@ std::size_t part_group::held_bytes(int device) const {
 }
 
 void part_group::trim_memory() {
+  const drain_parts_on_exception drain(*this);  // an error on one card: the parts on the others
   for (const auto& [device, shared] : state_->shared) {
     state_->make_room(device);
   }
@@ -595,6 +597,7 @@ std::vector<part_counters> part_group::counters() const {
 }
 
 void part_group::reset_reports() {
+  const drain_parts_on_exception drain(*this);  // the copies of the first parts
   synchronize();
   const std::vector<part_report> zeros(1);
   for (int part = 0; part < num_parts(); ++part) {
@@ -604,28 +607,33 @@ void part_group::reset_reports() {
   synchronize();  // `zeros` ends here
 }
 
-void part_group::synchronize() const {
+std::exception_ptr part_group::wait_for(const std::function<bool(std::size_t)>& wanted) const {
   std::exception_ptr first;
-  for (int part = 0; part < num_parts(); ++part) {
+  for (std::size_t part = 0; part < state_->devices.size(); ++part) {
+    const std::optional<resources>& res = state_->parts[part].res;
+    if (!res.has_value() || !wanted(part)) {
+      continue;  // a part has no resources yet if the constructor of the group throws
+    }
     try {
-      res(part).synchronize();
+      res->synchronize();
     } catch (...) {
       if (first == nullptr) {
         first = std::current_exception();
       }
     }
   }
-  if (first != nullptr) {
-    std::rethrow_exception(first);
+  return first;
+}
+
+void part_group::synchronize() const {
+  if (const std::exception_ptr error = wait_for([](std::size_t) { return true; })) {
+    std::rethrow_exception(error);
   }
 }
 
-void part_group::wait_for_pieces(const std::vector<std::size_t>& size_per_part) const {
-  for (int part = 0; part < num_parts(); ++part) {
-    if (size_per_part[static_cast<std::size_t>(part)] > 0) {
-      res(part).synchronize();
-    }
-  }
+std::exception_ptr part_group::wait_for_pieces(
+    const std::vector<std::size_t>& size_per_part) const {
+  return wait_for([&](std::size_t part) { return size_per_part[part] > 0; });
 }
 
 void part_group::wait_noexcept() const noexcept {

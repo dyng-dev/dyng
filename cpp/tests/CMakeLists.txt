@@ -1934,6 +1934,7 @@ if(DYNG_ENABLE_CUDA)
   dyng_add_test(
     NAME dyng_parts_cuda_tests
     SOURCES framework/parts_cuda_test.cu framework/part_access_probe.cu
+            hypergraph/stream_probe_kernels.cu
     LABELS gpu parts
     TEST_PREFIX cuda.
   )
@@ -1944,7 +1945,7 @@ if(DYNG_ENABLE_CUDA)
   if(TARGET dyng_dynamic_bfs)
     dyng_add_test(
       NAME dyng_split_bfs_cuda_tests
-      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
+      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu hypergraph/stream_probe_kernels.cu
       LABELS gpu parts
       TEST_PREFIX cuda.
     )

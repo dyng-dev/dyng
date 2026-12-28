@@ -8,7 +8,7 @@
 - **Deciders:** the AI assistant, on the author's behalf
 - **Builds on:** ADR 0016 (CUDA execution resources; item 10, the default stream is per thread),
   ADR 0120 (memory is released on the stream of the call), ADR 0103 and the slack hypergraph
-  storage of 0.4, ADR 0024 (dynG against dynG)
+  storage of 0.4, ADR 0024 (dynG against dynG), ADR 0131 (parts)
 
 ## Context
 
@@ -73,7 +73,10 @@ that memory came from a pool. They wait on purpose now.
    line of the calls that put work on the device: the graph's and the hypergraph's, `run_update()`
    for graphs and for hypergraphs, `static_enactor::run()`, and the members of the results that
    copy. The commit of a hypergraph also orders the work on the hypergraph's own stream first, so
-   that the wait covers both streams when they differ.
+   that the wait covers both streams when they differ. In a run on several parts (ADR 0131) every
+   part has a stream of its own, so there the guard is `drain_parts_on_exception`
+   (`framework/parts.hpp`), which waits for all of them. The calls of a group of parts use it, and an
+   engine on parts has to.
 3. **A thread that ends waits, whatever it did.** Items 1 and 2 are not enough. Some functions are
    `@async` by design (`buffer`, `copy()`, `to_space()`, `batch_reader::next()`), and rule 1 of the
    hang is about the past: once a thread has used dynG, the caller's own later work on the
@@ -112,9 +115,9 @@ The rest of the design follows from what happens at the end of threads and proce
 - **It is not a host synchronization of a call** and is not counted as one (invariant I9).
 - **The wait is for the default stream, whatever stream the calls used.** `scoped_device` knows the
   device of a call but not its stream, and the program's own later work can be on the default stream.
-  dynG still creates no stream itself and sets no environment variable, but CUDA makes the default
+  The wait creates no stream itself and sets no environment variable, but CUDA makes the default
   stream of a thread when somebody names it first. A thread that used dynG only on streams of the
-  program therefore gets one at its end ("Cost").
+  program, or of parts, therefore gets one at its end ("Cost").
 
 **What a thread may rely on** is in "Backends and resources" of the documentation. In short: while
 the program runs, a thread that used dynG may end with work under way. Two things change for
@@ -186,15 +189,17 @@ never will: the program then stops with a failure instead of blocking the suite.
 - `CudaThreadEndDlopen`: dynG in a library that is closed before or after the end of the thread.
 - `GraphThreads`, `HypergraphThreads` and `AlgorithmThreads`: every call of the containers and of
   all algorithms, with their early ends.
+- `PartsOnCards`, `PartsOnTwoCards` and `SplitBfsCasesOnOneCard`: an exception waits for the streams
+  of all parts, and a host thread ends while its parts still work.
 - `python/tests/test_threads_cuda.py`: `threading.Thread`, a pool that is shut down and one that the
   interpreter ends, in a process of its own with a time limit.
 
-**The same C++ tests with the library from before the change.** They are 173 cases, each run in a
-process of its own; 70 to 73 fail. In one run it was 73: in 20 the thread did not end, in 8 the
-stream was still busy when the call returned, and in 45 when it threw. Every one of them ended by its
-own limit. The other cases are calls that had waited already, or that were finished by accident as
-described above, and the two about a stream of the caller and a device that was reset. With the
-change all 173 pass.
+**The same C++ tests with the library from before the change.** Without those of the parts, which came
+later, they are 173 cases, each run in a process of its own; 70 to 73 fail. In one run it was 73: in
+20 the thread did not end, in 8 the stream was still busy when the call returned, and in 45 when it
+threw. Every one of them ended by its own limit. The other cases are calls that had waited already, or
+that were finished by accident as described above, and the two about a stream of the caller and a
+device that was reset. With the change all 173 pass.
 
 Seven more runs, with debug and release builds, gave 70, 72, 72, 72, 73, 73 and 73. In all of them
 the same 68 cases fail; five can pass with the library from before:

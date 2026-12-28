@@ -363,6 +363,9 @@ for (const part_violation& v : parts.violations()) { ... }  // waits for all par
   `cpp/tests/support/cycle_count.hpp` does.
 - What comes from another part is checked before it is used: an id against the number of vertices and
   its owner, a count against the capacity of the inbox. A wrong one stops all parts.
+- **An exception waits for all parts** (ADR 0133). Every call that puts work on them starts with
+  `drain_parts_on_exception` (`framework/parts.hpp`). `drain_on_exception`, which the framework's own
+  calls use, knows the stream of one handle only, and each part has its own.
 - **An update that has begun and not ended well leaves the engine without a valid state**, also after an
   `out_of_memory_error`. Mark that before the first allocation, or the next call takes the new edges
   for done and returns a wrong result.
@@ -392,7 +395,9 @@ C13 to C15 put this together ({doc}`conformance`, "Checks of code on several par
 
 **On two cards.** `ctest -L parts` runs everything that the visible cards allow. `ci/two_gpu.sh`
 runs the tests with the labels `gpu` and `parts` with two cards and accepts no skipped test; it is
-the step `two-gpu` of `ci/gpu_local.sh`:
+the step `two-gpu` of `ci/gpu_local.sh`. No other step sees two cards, so a new test that needs them
+gets both labels also if it uses no parts, as the one of a host thread that ends with work under way on
+two cards (ADR 0133):
 
 ```bash
 flock -s "$DYNG_SCRATCH/perf.lock" ci/two_gpu.sh build/dev-cuda 1
