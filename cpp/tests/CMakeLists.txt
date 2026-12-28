@@ -1937,7 +1937,16 @@ if(DYNG_ENABLE_CUDA)
   target_include_directories(dyng_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_cuda_tests)
 
-  # The context of the device at the end of a thread (ADR 0133). The tests reset the device, so they are a
+  # The end of a thread that used two devices (ADR 0133). The label `parts` is that of the tests which
+  # are run where two cards are visible; the others see one.
+  dyng_add_test(
+    NAME dyng_thread_end_devices_tests
+    SOURCES cuda/thread_end_devices_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu parts
+  )
+  target_include_directories(dyng_thread_end_devices_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_thread_end_devices_tests)
+  # And the context of the device at the end of a thread. The tests reset the device, so they are a
   # program of their own.
   dyng_add_test(
     NAME dyng_thread_end_context_tests

@@ -7,7 +7,8 @@
  *
  * Every thread here takes memory from the pool of the device resource and leaves with a kernel that
  * spins on its stream, mostly with work of dynG behind it. Nothing in these threads waits: that is
- * the point. The tests skip when no CUDA device is visible.
+ * the point. The tests skip when no CUDA device is visible. Two devices are in
+ * thread_end_devices_test.cpp, contexts in thread_end_context_test.cpp.
  */
 #include "support/thread_end.hpp"
 
@@ -167,26 +168,6 @@ TEST_F(CudaThreadEnd, AfterAnObjectOfTheThreadThatUsesDyngAtItsEnd) {
     expect_busy();
   });
   EXPECT_EQ(done.load(), 1);
-}
-
-TEST_F(CudaThreadEnd, OnEveryDeviceItUsed) {
-  int devices = 0;
-  ASSERT_EQ(cudaGetDeviceCount(&devices), cudaSuccess);
-  if (devices < 2) GTEST_SKIP() << "needs two CUDA devices";
-  const resources first = resources::cuda(0);
-  const resources second = resources::cuda(1);
-  for (const int busy : {0, 1}) {
-    SCOPED_TRACE("busy device " + std::to_string(busy));
-    run_in_a_thread("two devices", [&] {
-      // The device that is current at the end is not the busy one.
-      (void)dyng::buffer<std::int32_t>(first, count);
-      (void)dyng::buffer<std::int32_t>(second, count);
-      ASSERT_EQ(cudaSetDevice(busy), cudaSuccess);
-      (void)upload_behind_a_spin(busy == 0 ? first : second);
-      expect_busy();
-      ASSERT_EQ(cudaSetDevice(1 - busy), cudaSuccess);
-    });
-  }
 }
 
 // On a stream of the caller nothing is waited for: the thread ends while the work is under way.
