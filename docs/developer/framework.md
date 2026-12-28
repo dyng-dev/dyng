@@ -43,6 +43,7 @@ batch. `translate` is on the card but has no hook yet: no algorithm uses it (mos
 | `framework/composition.cpp` | `run_update()`: Step 0 of set semantics once, every before-commit half, one commit, every after-commit half |
 | `framework/workspace.hpp`, `scratch_buffer.hpp` | the workspace pool of a `resources` handle (ADR 0015) |
 | `core/budget_counters.hpp` | the per-thread allocation and host-synchronization counters behind I9 |
+| `core/drain_on_exception.hpp` | `drain_on_exception`: a call that puts work on the device starts with it, so that an exception waits for the stream before it leaves the call (ADR 0133) |
 | `operators/execution.hpp` | `DYNG_HD`, the atomics of functors, the host executors `sequential_exec` and `openmp_exec` (0.2; see [Writing hooks with operators](#writing-hooks-with-operators)) |
 | `operators/cuda_execution.cuh` | `cuda_exec`, the CUDA executor (CUDA translation units only) |
 | `util/row_access.cuh` | how a lean engine reads rows: `compact_rows`, `marked_compact_rows`, `row_lower_bound`, `row_find` (see [Rows of the lean engines](#rows-of-the-lean-engines)) |

@@ -15,6 +15,7 @@
 #include "support/thread_end.hpp"
 
 #include <dyng/core/array_view.hpp>
+#include <dyng/core/backend.hpp>
 #include <dyng/core/error.hpp>
 #include <dyng/core/registry.hpp>
 #include <dyng/core/resources.hpp>
@@ -57,11 +58,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <ostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -482,6 +485,23 @@ TEST_P(AlgorithmThreads, AThreadEndsAfterItsCall) {
       if (i % 2 == 0) queue_spin(cudaStreamPerThread);
       call();
     });
+  }
+}
+
+// The list above is written by hand. An algorithm that is missing there would not be tested, and
+// nobody would notice.
+TEST(AlgorithmThreadsList, HasEveryAlgorithmWithACudaBackend) {
+  std::set<std::string> names;
+  for (const scenario& s : scenarios()) names.insert(s.name);
+  for (const dyng::algorithm_info& algorithm : dyng::algorithms()) {
+    const std::vector<dyng::backend>& backends = algorithm.backends;
+    if (std::find(backends.begin(), backends.end(), dyng::backend::cuda) == backends.end()) {
+      continue;
+    }
+    for (const char* const call : {"_compute", "_update", "_clone"}) {
+      EXPECT_EQ(names.count(std::string(algorithm.name) + call), 1u)
+          << "add the calls of " << algorithm.name << " to scenarios() in this file (ADR 0133)";
+    }
   }
 }
 
