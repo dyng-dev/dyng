@@ -17,7 +17,7 @@
  *     equal counts on both.
  *   - The engine as a part of the library: several results of one batch, two streams, a change of
  *     the engine between two batches, the limit of the length, the profiler stages, and the budgets
- *     of allocations and host synchronizations.
+ *     of allocations and host synchronizations, also for batches that outgrow the engine's arrays.
  *
  * The mutants of the CTests `cycle_count.mutation.cuda.lean_*` are built with this file; each of
  * them must fail here. The committed histograms of the original are in
@@ -1790,6 +1790,181 @@ TEST_F(CycleCountLean, AScanThatWasPlannedUsesTheWholeBudget) {
         }
       }
     }
+  }
+}
+
+/// A batch of a growing_example.
+struct growing_step {
+  std::size_t deletions;     ///< the edges into the hub that it deletes
+  std::size_t insertions;    ///< those that it inserts
+  std::int64_t pairs_waits;  ///< the waits for a host array that outgrew its place: of the pairs
+  std::int64_t cuts_waits;   ///< and of the tables
+};
+
+/// Changed edges s -> hub with known numbers: every one has a pair for each of the `leaves`
+/// out-edges of the hub and one for the edge root -> s, and it lies on three cycles of length 4,
+/// root -> s -> hub -> leaf -> root, and on one of length 5.
+struct growing_example {
+  static constexpr std::int32_t sources = 1200;  ///< the first half of them starts with its edge
+  std::int32_t leaves;                           ///< the out-degree of the hub, vertex 0
+  std::vector<cc_edge> edges;                    ///< the edges of the graph
+  std::vector<char> present;                     ///< per source: is its edge in the graph
+
+  explicit growing_example(std::int32_t out_degree) : leaves(out_degree), present(sources, 0) {
+    for (std::int32_t leaf = 1; leaf <= leaves; ++leaf) {
+      edges.emplace_back(0, leaf);
+    }
+    for (std::int32_t s = 0; s < sources; ++s) {
+      edges.emplace_back(root(), source(s));
+      if (s < sources / 2) {
+        present[static_cast<std::size_t>(s)] = 1;
+        edges.emplace_back(source(s), 0);
+      }
+    }
+    for (const std::int32_t leaf : {1, 2, 3}) {
+      edges.emplace_back(leaf, root());
+    }
+    edges.emplace_back(4, 1);
+  }
+
+  [[nodiscard]] std::int32_t source(std::int32_t s) const {
+    return leaves + 1 + s;
+  }
+  [[nodiscard]] std::int32_t root() const {
+    return leaves + 1 + sources;
+  }
+  [[nodiscard]] std::int64_t vertices() const {
+    return std::int64_t{root()} + 1;
+  }
+  /// The histogram of a bound of 5.
+  [[nodiscard]] hist counts() const {
+    const auto in = static_cast<std::uint64_t>(std::count(present.begin(), present.end(), 1));
+    return {0, 0, 0, 0, 3 * in, in};
+  }
+  /// The next batch: the first edges that are there, and the first that are not.
+  batch_u next(const growing_step& step) {
+    std::vector<cc_edge> deleted;
+    std::vector<cc_edge> inserted;
+    for (std::int32_t s = 0; s < sources; ++s) {
+      char& here = present[static_cast<std::size_t>(s)];
+      if (here != 0 && deleted.size() < step.deletions) {
+        deleted.emplace_back(source(s), 0);
+        here = 0;
+      } else if (here == 0 && inserted.size() < step.insertions) {
+        inserted.emplace_back(source(s), 0);
+        here = 1;
+      }
+    }
+    EXPECT_EQ(deleted.size(), step.deletions);
+    EXPECT_EQ(inserted.size(), step.insertions);
+    return cc_batch<unweighted>(deleted, inserted);
+  }
+};
+
+/// Batches that outgrow the host arrays of a bound of 5, with strict budgets: no update waits more
+/// often than its budget says, and the budget has no slack. The wait for an array that is replaced
+/// is a part of it. (A build that does not count the waits compares what the engine says of them.)
+void check_growing_batches(std::int32_t leaves, const cycle_count_lean_knobs& knobs,
+                           const std::vector<growing_step>& steps) {
+  const dyng::detail::framework::strict_budgets_scope strict;
+  for (const auto& props :
+       {dyng::graph_properties::cycle_enum_compatible(), dyng::graph_properties{}}) {
+    SCOPED_TRACE(::testing::Message() << "as_sets=" << props.semantics.as_sets);
+    const resources res = resources::cuda();  // a new handle has no array of an earlier update
+    growing_example example(leaves);
+    graph_u g = cc_graph<graph_u>(res, example.vertices(), example.edges, props);
+    cycle_count::result r = cycle_count::compute(res, g, with(engine::lean, 5));
+    ASSERT_EQ(cc_counts(r), example.counts());
+    knobs_of(r) = knobs;
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+      const growing_step& step = steps[i];
+      SCOPED_TRACE(::testing::Message() << "batch " << i << " with " << step.deletions
+                                        << " deletions and " << step.insertions << " insertions");
+      const batch_u b = example.next(step);
+      ASSERT_NO_THROW((void)cycle_count::update(res, g, b.view(), r));
+      EXPECT_EQ(cc_counts(r), example.counts());
+      const cycle_count_lean_counters& did = counters_of(r);
+      EXPECT_EQ(did.path, cycle_count_lean_path::in_rows);
+      // A chunk holds the changes whose pairs fit it, and at least one. A pass of several chunks
+      // reads where the pairs of each change begin, and a chunk whose tables do not fit their array
+      // reads where those begin. A table has 6 slots, two for each half path leaf -> root -> s.
+      const std::uint64_t together =
+          std::max<std::uint64_t>(knobs.pair_chunk / (static_cast<std::uint64_t>(leaves) + 1), 1);
+      std::int64_t chunks = 0;
+      std::int64_t extra = step.pairs_waits + step.cuts_waits;
+      for (const std::size_t changes : {step.deletions, step.insertions}) {
+        const auto of_pass = static_cast<std::int64_t>((changes + together - 1) / together);
+        chunks += of_pass;
+        extra += of_pass > 1 ? of_pass : 0;  // the array, and the chunks after the first one
+        for (std::uint64_t left = changes; left > 0; left -= std::min(left, together)) {
+          extra += 6 * std::min(left, together) > knobs.table_slots ? 1 : 0;
+        }
+      }
+      EXPECT_EQ(did.pair_chunks, chunks);
+      EXPECT_EQ(did.extra_syncs, extra);
+      const auto report = dyng::detail::framework::last_budget_report();
+      EXPECT_EQ(report.measured, dyng::detail::budgets_enabled());
+      EXPECT_EQ(report.limit.host_syncs, dyng::detail::cycle_count_lean_host_syncs(5) + extra);
+      // The first update has no lists of an earlier one to wait for.
+      if (report.measured && i > 0) {
+        EXPECT_EQ(report.used.own_host_syncs(), report.limit.host_syncs);
+      }
+    }
+  }
+}
+
+// The sizes that everybody runs: a hub of 100,000 out-edges, so the 4 Mi pairs of a chunk are those
+// of 41 changes.
+TEST_F(CycleCountLean, GrowingBatchesAtAHubStayWithinTheBudget) {
+  check_growing_batches(100000, {},
+                        {{60, 60, 0, 0},
+                         {60, 60, 0, 0},
+                         {120, 120, 1, 0},
+                         {120, 120, 0, 0},
+                         {280, 280, 1, 0},
+                         {280, 280, 0, 0}});
+}
+
+// The same with tiny sizes, where both arrays grow, together or alone, and in the middle of an
+// update.
+TEST_F(CycleCountLean, GrowingBatchesWithTinySizesStayWithinTheBudget) {
+  constexpr std::int32_t leaves = 30;
+  {
+    SCOPED_TRACE("a chunk per change");
+    cycle_count_lean_knobs knobs;
+    knobs.pair_chunk = 40;
+    check_growing_batches(leaves, knobs,
+                          {{60, 60, 0, 0},
+                           {60, 60, 0, 0},
+                           {120, 120, 1, 0},
+                           {30, 200, 1, 0},
+                           {200, 30, 0, 0},
+                           {280, 280, 0, 0}});
+  }
+  {
+    SCOPED_TRACE("a table per change");
+    cycle_count_lean_knobs knobs;
+    knobs.table_slots = 9;
+    check_growing_batches(leaves, knobs,
+                          {{60, 60, 0, 0},
+                           {60, 60, 0, 0},
+                           {120, 120, 0, 1},
+                           {30, 200, 0, 1},
+                           {200, 30, 0, 0},
+                           {280, 280, 0, 0}});
+  }
+  {
+    SCOPED_TRACE("both");
+    cycle_count_lean_knobs knobs;
+    knobs.pair_chunk = 3100;  // 100 changes
+    knobs.table_slots = 9;
+    check_growing_batches(leaves, knobs,
+                          {{20, 20, 0, 0},
+                           {20, 20, 0, 0},
+                           {40, 60, 0, 1},
+                           {120, 200, 1, 1},
+                           {320, 320, 1, 0},
+                           {320, 320, 0, 0}});
   }
 }
 

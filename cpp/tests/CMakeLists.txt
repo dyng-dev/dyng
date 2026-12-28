@@ -1131,6 +1131,7 @@ if(DYNG_MUTATION_TESTS AND DYNG_ENABLE_CUDA AND TARGET dyng_cycle_count_lean)
       "hub_tail_dropped|DYNG_MUTATION_CUDA_LEAN_HUB_TAIL_DROPPED|fail"
       "no_equal_middle|DYNG_MUTATION_CUDA_LEAN_NO_EQUAL_MIDDLE|fail"
       "table_part_twice|DYNG_MUTATION_CUDA_LEAN_TABLE_PART_TWICE|fail"
+      "release_not_counted|DYNG_MUTATION_CUDA_LEAN_RELEASE_NOT_COUNTED|fail"
   )
   set(_dyng_lean_targets ${_lib} ${_suite})
   foreach(_entry IN LISTS _dyng_lean_mutants)
