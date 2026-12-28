@@ -155,11 +155,11 @@ suite.
 - `python/tests/test_threads_cuda.py`: `threading.Thread`, a pool that is shut down and one that the
   interpreter ends, in a process of its own with a time limit.
 
-**The same C++ tests with the library from before the change.** They are 171 cases, each run in a
+**The same C++ tests with the library from before the change.** They are 170 cases, each run in a
 process of its own; 71 fail. In 18 the thread does not end, in 8 the stream is still busy when the
 call returns, and in 45 when it throws. Every one of them ends by its own limit. The other cases are
 calls that had waited already, or that were finished by accident as described above, and the one
-about a stream of the caller. With the change all 171 pass.
+about a stream of the caller. With the change all 170 pass.
 The six cases of the Python test all fail before the change, because the process does not end within
 its two minutes, and pass with it, also with a module that is built like the wheels.
 
