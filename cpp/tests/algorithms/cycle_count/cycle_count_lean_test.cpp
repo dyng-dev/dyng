@@ -189,25 +189,28 @@ std::vector<cc_edge> edges_of(const resources& res, const graph_t& g) {
 /// Named graph properties: the batch semantics that cycle_count accepts, directed and undirected.
 std::vector<std::pair<const char*, dyng::graph_properties>> every_semantics() {
   const auto keep = dyng::batch_semantics::self_loop::keep;
-  std::vector<std::pair<const char*, dyng::graph_properties>> out;
-  dyng::graph_properties set = dyng::graph_properties::cycle_enum_compatible();
-  out.emplace_back("set", set);
-  set.semantics.on_self_loop = keep;
-  out.emplace_back("set, self-loops kept", set);
-  set.directed = false;
-  out.emplace_back("undirected set, self-loops kept", set);
-  dyng::graph_properties upsert;
-  out.emplace_back("upsert", upsert);
-  upsert.directed = false;
-  out.emplace_back("undirected upsert", upsert);
+  const dyng::graph_properties set = dyng::graph_properties::cycle_enum_compatible();
+  dyng::graph_properties set_keep = set;
+  set_keep.semantics.on_self_loop = keep;
+  dyng::graph_properties undirected_set_keep = set_keep;
+  undirected_set_keep.directed = false;
+  const dyng::graph_properties upsert{};
+  dyng::graph_properties undirected_upsert;
+  undirected_upsert.directed = false;
   dyng::graph_properties ignore;
   ignore.semantics.on_existing_insert = dyng::batch_semantics::existing_insert::ignore;
   ignore.semantics.on_self_loop = keep;
-  out.emplace_back("ignore, self-loops kept", ignore);
   dyng::graph_properties insertions_first;
   insertions_first.semantics.deletions_first = false;
-  out.emplace_back("insertions first", insertions_first);
-  return out;
+  // One list and no emplace_back: GCC 13 warns of an overflow (-Wstringop-overflow) in the growth of
+  // this vector at -O3, where there is none.
+  return {{"set", set},
+          {"set, self-loops kept", set_keep},
+          {"undirected set, self-loops kept", undirected_set_keep},
+          {"upsert", upsert},
+          {"undirected upsert", undirected_upsert},
+          {"ignore, self-loops kept", ignore},
+          {"insertions first", insertions_first}};
 }
 
 /// What a batch of a chain does.
