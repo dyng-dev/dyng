@@ -72,7 +72,8 @@ other call that puts work on the device starts with `drain_on_exception`
 (`core/drain_on_exception.hpp`), and every call ends with a wait unless it has waited for its last
 work already. Add `compute()`, `update()` and the members of the result that copy to `scenarios()` in
 `cpp/tests/algorithms/algorithm_threads_test.cpp`, which checks both; it fails for an algorithm with
-a cuda backend that is not there.
+a cuda backend that is not there. It does not notice a missing engine: add the calls of a new engine
+too, one for each way through it that allocates or waits elsewhere.
 
 ## 7. Bindings, CLI and example
 

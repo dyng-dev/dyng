@@ -190,7 +190,7 @@ never will: the program then stops with a failure instead of blocking the suite.
 - `CudaThreadEndContext`: a context of the program, and a device that was reset.
 - `CudaThreadEndDlopen`: dynG in a library that is closed before or after the end of the thread.
 - `GraphThreads`, `HypergraphThreads` and `AlgorithmThreads`: every call of the containers and of
-  all algorithms, with their early ends.
+  all algorithms, with their early ends and the ways through the lean engine of `cycle_count`.
 - `PartsOnCards`, `PartsOnTwoCards` and `SplitBfsCasesOnOneCard`: an exception waits for the streams
   of all parts, and a host thread ends while its parts still work.
 - `PartsThatFailOnCards` and `PartsThatFailOnTwoCards`: the constructor of a group of parts,
@@ -200,12 +200,12 @@ never will: the program then stops with a failure instead of blocking the suite.
 - `python/tests/test_threads_cuda.py`: `threading.Thread`, a pool that is shut down and one that the
   interpreter ends, in a process of its own with a time limit.
 
-**The same C++ tests with the library from before the change.** Without those of the parts, which came
-later, they are 173 cases, each run in a process of its own; 70 to 73 fail. In one run it was 73: in
-20 the thread did not end, in 8 the stream was still busy when the call returned, and in 45 when it
-threw. Every one of them ended by its own limit. The other cases are calls that had waited already, or
-that were finished by accident as described above, and the two about a stream of the caller and a
-device that was reset. With the change all 173 pass.
+**The same C++ tests with the library from before the change.** Without those of the parts and of the
+lean engine of `cycle_count`, which came later, they are 173 cases, each run in a process of its own;
+70 to 73 fail. In one run it was 73: in 20 the thread did not end, in 8 the stream was still busy when
+the call returned, and in 45 when it threw. Every one of them ended by its own limit. The other cases
+are calls that had waited already, or that were finished by accident as described above, and the two
+about a stream of the caller and a device that was reset. With the change all 173 pass.
 
 Seven more runs, with debug and release builds, gave 70, 72, 72, 72, 73, 73 and 73. In all of them
 the same 68 cases fail; five can pass with the library from before:
@@ -305,6 +305,7 @@ Two readings need a word:
 - A new `@sync` call that puts work on the device starts with `drain_on_exception` and ends with a
   wait, unless its last work was waited for already. `AlgorithmThreads` runs the calls of every
   algorithm in the build. A new algorithm adds its own there, and a test fails if one with a cuda
-  backend is missing ("Add an algorithm" in the documentation).
+  backend is missing ("Add an algorithm" in the documentation). A new engine of an algorithm adds its
+  calls too; no test notices if they are missing.
 - Programs on 0.4.0 can call `resources::synchronize()` (Python: `Resources.synchronize()`) as the
   last thing in every thread that used the device, and in every task of a pool.
