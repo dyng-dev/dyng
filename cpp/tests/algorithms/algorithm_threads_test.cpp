@@ -7,8 +7,10 @@
  *
  * compute(), update() and the members of the results, among them the calls that stop early: a
  * compute() of label_propagation that ends after one iteration, an update() beyond its iteration
- * limit or its work budget. Every call runs behind a kernel that spins (support/thread_end.hpp);
- * each algorithm's part is compiled when the algorithm is built (DYNG_ALGORITHM_<NAME>).
+ * limit or its work budget. The lean engine of cycle_count (ADR 0122) runs on each of its ways, for
+ * a batch that is merged on the device and for one that is not. Every call runs behind a kernel
+ * that spins (support/thread_end.hpp); each algorithm's part is compiled when the algorithm is
+ * built (DYNG_ALGORITHM_<NAME>).
  */
 #include "hypergraph/hypergraph_support.hpp"
 #include "support/gtest_helpers.hpp"
@@ -30,6 +32,8 @@
 #include <dyng/hypergraph/hypergraph_properties.hpp>
 #include <dyng/update.hpp>
 #if defined(DYNG_ALGORITHM_CYCLE_COUNT)
+#include "algorithms/cycle_count/problem.hpp"
+
 #include <dyng/cycle_count.hpp>
 #endif
 #if defined(DYNG_ALGORITHM_DYNAMIC_BFS)
@@ -359,6 +363,162 @@ void add_hyper_sssp(std::vector<scenario>& out) {
 }
 #endif
 
+#if defined(DYNG_ALGORITHM_CYCLE_COUNT)
+namespace cc = dyng::cycle_count;
+using plain_graph = dyng::graph<std::int32_t, std::int32_t, dyng::unweighted>;
+
+/// The edges of make_graph() without weights and under set semantics. The framework normalizes a
+/// batch for this graph and merges it on the device, and gives the lean engine the marks of the
+/// changed edges. On make_graph() itself the engine uploads the changes and marks them, and the
+/// graph after the batch is uploaded again.
+plain_graph make_plain_graph(const resources& res) {
+  constexpr std::int32_t n = 64;
+  dyng::edge_list<std::int32_t, dyng::unweighted> list;
+  list.num_vertices = n;
+  for (std::int32_t v = 0; v < n; ++v) {
+    list.add_edge(v, (v + 1) % n);
+    if (v % 3 == 0) list.add_edge(v, (v + 11) % n);
+  }
+  return plain_graph::from_edges(res, list.view(), dyng::graph_properties::cycle_enum_compatible());
+}
+
+/// The changes of graph_batch() for either graph, or (`back`) those that undo them.
+template <typename graph_t>
+auto lean_batch(bool back) {
+  using weight_t = typename graph_t::weight_type;
+  const std::vector<std::pair<std::int32_t, std::int32_t>> old_edges = {{1, 2}, {9, 20}};
+  const std::vector<std::pair<std::int32_t, std::int32_t>> new_edges = {{0, 5}, {5, 2}, {40, 3}};
+  constexpr bool weighted = !dyng::is_unweighted_v<weight_t>;
+  dyng::edge_batch<std::int32_t, weight_t> b(weighted ? 2 : 0);
+  for (const auto& [u, v] : back ? new_edges : old_edges) b.delete_edge(u, v);
+  for (const auto& [u, v] : back ? old_edges : new_edges) {
+    if constexpr (weighted) {
+      b.insert_edge(u, v, {1, 2});
+    } else {
+      b.insert_edge(u, v);
+    }
+  }
+  return b;
+}
+
+template <typename graph_t>
+cc::result lean_compute(const resources& res, const graph_t& g, int max_length) {
+  cc::options opt;
+  opt.max_length = max_length;
+  opt.cuda_engine = dyng::engine::lean;
+  return cc::compute(res, g, opt);
+}
+
+/// A way through the lean engine: the bound and the internal knobs that lead there, and what the
+/// counters of an update and of the next one say if both went it.
+struct lean_way {
+  using knobs_type = dyng::detail::cycle_count_lean_knobs;
+  using counters_type = dyng::detail::cycle_count_lean_counters;
+  std::string name;
+  int max_length;
+  knobs_type knobs;
+  std::function<bool(const counters_type& first, const counters_type& second)> taken;
+};
+
+std::vector<lean_way> lean_ways() {
+  using path = dyng::detail::cycle_count_lean_path;
+  using counters = lean_way::counters_type;
+  // The first scan finds more hits than its buffer holds, which grows, and is repeated; every row
+  // of two edges is scanned in pieces. The buffer stays in the pool of the handle, so a later call
+  // with the same handle scans once.
+  lean_way::knobs_type scan;
+  scan.path = path::scan;
+  scan.first_hits = 1;
+  scan.hub_entries = 1;
+  // The hits are too many for one scan: each pass scans its own graph, for one group of sources
+  // after the other.
+  lean_way::knobs_type groups = scan;
+  groups.max_hits = 2;
+  // The host reads where each change begins, to cut the pairs into chunks and to share the array of
+  // tables; a table that does not fit is counted in parts.
+  lean_way::knobs_type parts;
+  parts.pair_chunk = 6;
+  parts.walk_chunk = 2;
+  parts.table_slots = 3;
+  parts.hub_entries = 1;
+  return {
+      {"walks",
+       4,
+       {},
+       [](const counters& a, const counters& b) {
+         return a.path == path::walk && b.path == path::walk;
+       }},
+      {"scan", 4, scan,
+       [](const counters& a, const counters& b) {
+         return a.path == path::scan && b.path == path::scan && a.scans <= 2 && b.scans == 1 &&
+                a.hub_pieces > 0;
+       }},
+      {"groups_of_sources", 4, groups,
+       [](const counters& a, const counters& b) {
+         return a.path == path::scan_per_pass && b.path == path::scan_per_pass && a.groups > 2 &&
+                b.groups > 2;
+       }},
+      {"in_rows",
+       5,
+       {},
+       [](const counters& a, const counters& b) {
+         return a.path == path::in_rows && b.path == path::in_rows && a.tables == 2 &&
+                b.tables == 2 && a.table_parts + b.table_parts == 0;
+       }},
+      {"parts_of_tables", 5, parts,
+       [](const counters& a, const counters& b) {
+         return a.path == path::in_rows && b.path == path::in_rows && a.pair_chunks > 2 &&
+                b.pair_chunks > 2 && a.table_parts > 0 && b.table_parts > 0;
+       }},
+  };
+}
+
+/// Two updates in a row: the second one finds the arrays that the first one has returned to the
+/// pool. Each must have finished its work, and both must have gone the way.
+template <typename graph_t, typename make_t>
+void add_lean_updates(std::vector<scenario>& out, const std::string& kind, make_t make) {
+  for (const lean_way& way : lean_ways()) {
+    out.push_back({"cycle_count_lean_" + kind + "_" + way.name,
+                   [=](const resources& res) -> std::function<void()> {
+                     auto g = share(make(res));
+                     auto r = share(lean_compute(res, *g, way.max_length));
+                     dyng::detail::cycle_count_state& state =
+                         dyng::detail::cycle_count_access::state(*r);
+                     state.lean_knobs = way.knobs;
+                     return [=, &res, &state] {
+                       (void)cc::update(res, *g, lean_batch<graph_t>(false).view(), *r);
+                       const lean_way::counters_type first = state.lean_counters;
+                       if (!dyng::test::is_finished(cudaStreamPerThread))
+                         throw std::runtime_error("the first update left work under way");
+                       (void)cc::update(res, *g, lean_batch<graph_t>(true).view(), *r);
+                       if (!way.taken(first, state.lean_counters))
+                         throw std::runtime_error("the updates went another way");
+                     };
+                   }});
+  }
+}
+
+void add_cycle_count(std::vector<scenario>& out) {
+  add_algorithm(
+      out, "cycle_count", [](const resources& res) { return make_graph(res, true); },
+      [](const resources& res, const weighted_graph& g) {
+        cc::options opt;
+        opt.max_length = 5;
+        return cc::compute(res, g, opt);
+      },
+      update_graph);
+  add_algorithm(
+      out, "cycle_count_lean", make_plain_graph,
+      [](const resources& res, const plain_graph& g) { return lean_compute(res, g, 5); },
+      [](const resources& res, plain_graph& g, cc::result& r) {
+        (void)cc::update(res, g, lean_batch<plain_graph>(false).view(), r);
+      });
+  add_lean_updates<plain_graph>(out, "set", make_plain_graph);
+  add_lean_updates<weighted_graph>(out, "upsert",
+                                   [](const resources& res) { return make_graph(res, true); });
+}
+#endif
+
 /// The calls of every algorithm in this build.
 std::vector<scenario> scenarios() {
   std::vector<scenario> out;
@@ -404,14 +564,7 @@ std::vector<scenario> scenarios() {
       update_graph);
 #endif
 #if defined(DYNG_ALGORITHM_CYCLE_COUNT)
-  add_algorithm(
-      out, "cycle_count", [](const resources& res) { return make_graph(res, true); },
-      [](const resources& res, const weighted_graph& g) {
-        dyng::cycle_count::options opt;
-        opt.max_length = 5;
-        return dyng::cycle_count::compute(res, g, opt);
-      },
-      update_graph);
+  add_cycle_count(out);
 #endif
 #if defined(DYNG_ALGORITHM_DYNAMIC_BFS)
   add_algorithm(
