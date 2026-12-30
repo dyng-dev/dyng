@@ -117,7 +117,7 @@ TEST(ConformanceKit, C4FailsWhenTheEnginesDisagree) {
 enum class lean_engine {
   correct,  ///< the fake's
   broken,   ///< the fake's, and every update then corrupts one level
-  missing   ///< compute() refuses engine::lean, as every algorithm does today
+  missing   ///< compute() refuses engine::lean, as an algorithm without that engine does
 };
 
 /// A levels result with the engine that it was computed with.

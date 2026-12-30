@@ -29,8 +29,10 @@
 #              whole MOSP update, combined graph included): byte parity with MOSP-CUDA e220ee2 on
 #              every case, and conformance check C4 (fused == operators) on the corpus;
 #              and the cycle_count corpus of the original's CUDA backend (compare.py cycle_count
-#              --set cycle_count_cuda --configs cuda,cuda:resident through dyng-compat-cycle-enum):
-#              byte parity with CycleEnumeration-GPU 0a976ad; each skipped when its goldens
+#              --set cycle_count_cuda --configs cuda,cuda:resident,cuda:lean through
+#              dyng-compat-cycle-enum): byte parity with CycleEnumeration-GPU 0a976ad, for the
+#              fused engine in both scopes and for the lean engine (cuda:lean lists the cases with
+#              cycles above 5 vertices as left out); each skipped when its goldens
 #              ($DYNG_SCRATCH/goldens, parity/export_goldens.py) or its compat tool are missing
 #   memcheck   compute-sanitizer --tool memcheck --leak-check full on every executable with gpu
 #              tests (randomized suites with DYNG_TEST_SEEDS=2). Tests that make CUDA API calls
@@ -45,7 +47,8 @@
 #              `invalidated` read raced with the insertion-head appends; about 2 minutes); and on
 #              the CUDA cycle_count suite (dyng_cycle_count_cuda_tests, DYNG_TEST_SEEDS=2)
 #   racecheck  compute-sanitizer --tool racecheck on the CUDA cycle_count suite (shared-memory
-#              hazards of its kernels and of the CUB scans; DYNG_TEST_SEEDS=2)
+#              hazards of its kernels and of the CUB scans; DYNG_TEST_SEEDS=2), as one process per
+#              test suite, side by side (ci/split_gtest.py)
 #   plugin     the CUDA plugin wheel from Python (ADR 0030/0031): ci/plugin_wheels.sh builds the
 #              core wheel and the dyng-cu13 plugin wheel of this tree (DYNG_GPU_PLUGINS, default
 #              cu13, and "cu12 cu13" when a CUDA 12 toolkit is found: DYNG_CUDA12_ROOT or
@@ -358,7 +361,7 @@ if ! skipped parity; then
     echo "cycle_count cuda goldens or ${compat_cc} missing; skipped"
     record "parity (cycle_count cuda goldens)" skipped
   elif heavy python3 parity/compare.py cycle_count --exe "${compat_cc}" \
-    --set cycle_count_cuda --configs cuda,cuda:resident; then
+    --set cycle_count_cuda --configs cuda,cuda:resident,cuda:lean; then
     record "parity (cycle_count cuda goldens)" passed
   else
     record "parity (cycle_count cuda goldens)" FAILED
@@ -461,8 +464,12 @@ if ! skipped racecheck; then
   if [ -z "${sanitizer}" ] || [ ! -x "${cc_tests}" ]; then
     echo "compute-sanitizer or ${cc_tests} missing"
     record racecheck FAILED
-  elif DYNG_TEST_SEEDS=2 sanitize "${sanitizer}" --tool racecheck --racecheck-report all \
-    --error-exitcode 1 "${cc_tests}" --gtest_brief=1; then
+  # Slow since the lean engine has a suite of its own, so one process per test suite. Two suites test
+  # host code only and need company, as HypergraphKitGenerators above. If a process dies, the retry of
+  # ADR 0112 repeats the whole step.
+  elif DYNG_TEST_SEEDS=2 sanitize python3 ci/split_gtest.py --by suite \
+    --join '^CycleCount(LeanRule|Options)$' --exe "${cc_tests}" --gtest-arg=--gtest_brief=1 -- \
+    "${sanitizer}" --tool racecheck --racecheck-report all --error-exitcode 1; then
     record racecheck passed
   else
     record racecheck FAILED

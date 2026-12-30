@@ -1,8 +1,9 @@
 # ADR 0131: Parts, and the checks of code on several GPUs
 
-- **Status:** Proposed (2026-12-23). Item 8 makes a new step of the local GPU gate a condition of a
-  0.5 release, and gates are the author's decision (GOVERNANCE.md, "Delegation of technical ADRs"),
-  so the merge of its pull request accepts it. The other items are technical.
+- **Status:** Accepted (2026-12-27, by the author's merge of pull request #32, `f002e74`; GOVERNANCE.md,
+  approvals log). Item 8 makes a new step of the local GPU gate a condition of a 0.5 release, and
+  gates are the author's decision (GOVERNANCE.md, "Delegation of technical ADRs"). The other items are
+  technical.
 - **Date:** 2026-12-23
 - **Deciders:** S M Shovan (item 8); the rest prepared by the AI assistant
 - **Builds on:** ADR 0016 (CUDA execution resources), ADR 0022 (the conformance kit), ADR 0062 (the

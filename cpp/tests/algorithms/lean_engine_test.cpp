@@ -3,14 +3,16 @@
 /**
  * @file lean_engine_test.cpp
  * @brief engine::lean as the cuda_engine option of every algorithm that has the option (sssp,
- *        mosp, cycle_count, triad_count, label_propagation, hyper_sssp). No algorithm has a lean
- *        engine yet, so:
+ *        mosp, cycle_count, triad_count, label_propagation, hyper_sssp):
  *
- *   - on the cuda backend compute() and update() refuse it with a not_supported_error that names
+ *   - an algorithm without a lean engine (all but cycle_count, whose engine has its own suite:
+ *     cycle_count/cycle_count_lean_test.cpp) refuses it on the cuda backend: compute() and update()
+ *     throw a not_supported_error that names
  *     the call, the algorithm and the engines that exist, before anything changes: the graph, its
  *     version, and the bytes, the version and the usability of every result, in dyng::update()
  *     of several results also of those that did not ask for it. set_options() accepts it. The
- *     same batch then works with engine::automatic and gives what a fresh compute() gives;
+ *     same batch then works with engine::automatic and gives what a fresh compute() gives. A
+ *     result that runs its lean engine shares a batch with a result of another algorithm;
  *   - the host backends ignore the option: the results and the engine that ran are those of
  *     engine::automatic;
  *   - a value outside the enumeration is an invalid_argument_error wherever the algorithm reads the
@@ -20,7 +22,7 @@
  * Compiled twice, as the suites of the algorithms (support/gtest_helpers.hpp: the host backends,
  * and with DYNG_TEST_CUDA=1 the cuda backend); each algorithm's part is compiled when the
  * algorithm is built (DYNG_ALGORITHM_<NAME>, a subset build of DYNG_ALGORITHMS). An algorithm that
- * gets a lean engine replaces its case here by tests of the engine.
+ * gets a lean engine leaves refusing_cases and gets tests of the engine.
  */
 #include "support/gtest_helpers.hpp"
 
@@ -191,7 +193,6 @@ struct mosp_case : small_graph_case {
 #if defined(DYNG_ALGORITHM_CYCLE_COUNT)
 struct cycle_count_case : small_graph_case {
   static constexpr const char* name = "cycle_count";
-  [[maybe_unused]] static constexpr const char* alternatives = "engine::automatic or engine::fused";
   static constexpr bool checks_values = true;  ///< on every backend, compute() and set_options()
   static constexpr bool compute_checks = true;
   using result = dyng::cycle_count::result;
@@ -460,6 +461,7 @@ template <typename first_t, typename... rest_t>
 struct cases_after {
   using type = ::testing::Types<rest_t...>;
 };
+/// Every algorithm with the option.
 using all_cases = cases_after<void
 #if defined(DYNG_ALGORITHM_SSSP)
                               ,
@@ -486,6 +488,32 @@ using all_cases = cases_after<void
                               hyper_sssp_case
 #endif
                               >::type;
+
+#if defined(DYNG_TEST_CUDA) && DYNG_TEST_CUDA
+/// The algorithms without a lean engine.
+using refusing_cases = cases_after<void
+#if defined(DYNG_ALGORITHM_SSSP)
+                                   ,
+                                   sssp_case
+#endif
+#if defined(DYNG_ALGORITHM_MOSP)
+                                   ,
+                                   mosp_case
+#endif
+#if defined(DYNG_ALGORITHM_TRIAD_COUNT)
+                                   ,
+                                   triad_count_case
+#endif
+#if defined(DYNG_ALGORITHM_LABEL_PROPAGATION)
+                                   ,
+                                   label_propagation_damped, label_propagation_in_place
+#endif
+#if defined(DYNG_ALGORITHM_HYPER_SSSP)
+                                   ,
+                                   hyper_sssp_case
+#endif
+                                   >::type;
+#endif
 
 template <typename case_t>
 class LeanEngine : public ::testing::Test {
@@ -551,7 +579,12 @@ void expect_refused(const char* call, function_t&& f) {
   }
 }
 
-TYPED_TEST(LeanEngine, ComputeRefuses) {
+template <typename case_t>
+class LeanEngineRefusal : public LeanEngine<case_t> {};
+TYPED_TEST_SUITE(LeanEngineRefusal, refusing_cases, case_names);
+GTEST_ALLOW_UNINSTANTIATED_PARAMETERIZED_TEST(LeanEngineRefusal);  // cycle_count alone
+
+TYPED_TEST(LeanEngineRefusal, ComputeRefuses) {
   for (const backend b : backends_of<TypeParam>()) {
     const resources res = dyng::test::make_resources(b);
     auto g = TypeParam::make(res);
@@ -568,7 +601,7 @@ TYPED_TEST(LeanEngine, ComputeRefuses) {
   }
 }
 
-TYPED_TEST(LeanEngine, UpdateRefusesBeforeAnythingChanges) {
+TYPED_TEST(LeanEngineRefusal, UpdateRefusesBeforeAnythingChanges) {
   for (const backend b : backends_of<TypeParam>()) {
     const resources res = dyng::test::make_resources(b);
     auto g = TypeParam::make(res);
@@ -596,7 +629,7 @@ TYPED_TEST(LeanEngine, UpdateRefusesBeforeAnythingChanges) {
   }
 }
 
-TYPED_TEST(LeanEngine, OneRefusingResultOfACompositionChangesNone) {
+TYPED_TEST(LeanEngineRefusal, OneRefusingResultOfACompositionChangesNone) {
   for (const backend b : backends_of<TypeParam>()) {
     const resources res = dyng::test::make_resources(b);
     auto g = TypeParam::make(res);
@@ -630,31 +663,65 @@ TYPED_TEST(LeanEngine, OneRefusingResultOfACompositionChangesNone) {
   }
 }
 
-#if defined(DYNG_ALGORITHM_SSSP) && defined(DYNG_ALGORITHM_CYCLE_COUNT)
+#if defined(DYNG_ALGORITHM_SSSP) && defined(DYNG_ALGORITHM_MOSP)
 // The refusal of one algorithm keeps the result of another one.
-TEST(LeanEngineComposition, ARefusingCycleCountKeepsAnSsspResult) {
+TEST(LeanEngineComposition, ARefusingMospKeepsAnSsspResult) {
   if (!dyng::backend_available(backend::cuda)) {
     GTEST_SKIP() << "no CUDA device";
   }
   const resources res = resources::cuda();
   weighted_graph g = small_graph(res);
   auto tree = sssp_case::compute(res, g, engine::automatic);
-  auto cycles = cycle_count_case::compute(res, g, engine::automatic);
-  ask_for(cycles, engine::lean);
+  auto trees = mosp_case::compute(res, g, engine::automatic);
+  ask_for(trees, engine::lean);
   const std::uint64_t version = g.version();
+  const snapshot tree_before = sssp_case::take(tree);
+  const snapshot trees_before = mosp_case::take(trees);
+  const auto batch = small_graph_batch();
+  expect_refused<mosp_case>("update",
+                            [&] { (void)dyng::update(res, g, batch.view(), tree, trees); });
+  EXPECT_EQ(g.version(), version);
+  EXPECT_EQ(sssp_case::take(tree), tree_before);
+  EXPECT_EQ(mosp_case::take(trees), trees_before);
+  ask_for(trees, engine::automatic);
+  (void)dyng::update(res, g, batch.view(), tree, trees);
+  EXPECT_EQ(sssp_case::take(tree), sssp_case::take(sssp_case::compute(res, g, engine::automatic)));
+  EXPECT_EQ(mosp_case::take(trees), mosp_case::take(mosp_case::compute(res, g, engine::automatic)));
+}
+#endif
+
+#if defined(DYNG_ALGORITHM_SSSP) && defined(DYNG_ALGORITHM_CYCLE_COUNT)
+// One batch for a result of the lean engine and a result of an algorithm without one: each runs its
+// own engine. If the other one asks for lean too, neither changes.
+TEST(LeanEngineComposition, ALeanCycleCountSharesABatchWithAnSsspResult) {
+  if (!dyng::backend_available(backend::cuda)) {
+    GTEST_SKIP() << "no CUDA device";
+  }
+  const resources res = resources::cuda();
+  weighted_graph g = small_graph(res);
+  dyng::cycle_count::options opt;
+  opt.max_length = 5;
+  opt.cuda_engine = engine::lean;
+  auto tree = sssp_case::compute(res, g, engine::automatic);
+  auto cycles = dyng::cycle_count::compute(res, g, opt);
   const snapshot tree_before = sssp_case::take(tree);
   const snapshot cycles_before = cycle_count_case::take(cycles);
   const auto batch = small_graph_batch();
-  expect_refused<cycle_count_case>("update",
-                                   [&] { (void)dyng::update(res, g, batch.view(), tree, cycles); });
-  EXPECT_EQ(g.version(), version);
+  ask_for(tree, engine::lean);
+  expect_refused<sssp_case>("update",
+                            [&] { (void)dyng::update(res, g, batch.view(), cycles, tree); });
+  EXPECT_EQ(g.version(), 0U);
   EXPECT_EQ(sssp_case::take(tree), tree_before);
   EXPECT_EQ(cycle_count_case::take(cycles), cycles_before);
-  ask_for(cycles, engine::automatic);
-  (void)dyng::update(res, g, batch.view(), tree, cycles);
+  ask_for(tree, engine::automatic);
+  const auto [of_tree, of_cycles] = dyng::update(res, g, batch.view(), tree, cycles);
+  EXPECT_NE(of_tree.engine_used, engine::lean);
+  EXPECT_EQ(of_cycles.engine_used, engine::lean);
+  EXPECT_NE(cycle_count_case::take(cycles), cycles_before);
   EXPECT_EQ(sssp_case::take(tree), sssp_case::take(sssp_case::compute(res, g, engine::automatic)));
+  opt.cuda_engine = engine::fused;
   EXPECT_EQ(cycle_count_case::take(cycles),
-            cycle_count_case::take(cycle_count_case::compute(res, g, engine::automatic)));
+            cycle_count_case::take(dyng::cycle_count::compute(res, g, opt)));
 }
 #endif
 

@@ -8,7 +8,7 @@
                                   [--configs sequential,openmp:4,openmp:56] [--full] [--json ...]
 
     parity/export_goldens.py cycle_count --set cycle_count_cuda [--cases ...]
-    parity/compare.py cycle_count --exe ... --configs cuda,cuda:resident,cuda:int64
+    parity/compare.py cycle_count --exe ... --configs cuda,cuda:resident,cuda:int64,cuda:lean
 
 (or `parity/cycle_count_goldens.py export|compare ...` directly; PLAN Sections 6.3, 6.4.3, 8.3).
 
@@ -56,6 +56,14 @@ compare verifies the corpus against parity/goldens.toml, then replays every case
         count of the same graph, compared in count/) fix the delta. Cases marked heavy (COLLAB) are
         not replayed sequentially unless --full. Exit status: 0 all equal, 1 a mismatch or an
         error, 77 the goldens are missing (CTest skips the test).
+
+        The configuration cuda:lean gives --cuda-engine lean. An update case also requires that the
+        program names lean as the engine that ran (its line "engine_used="), so an option that gets
+        lost is a mismatch. A count case runs the static counter, which is the same with every
+        engine: it only shows that the engine is accepted. The lean engine counts cycles of up to
+        LEAN_MAX_LENGTH vertices, so the cases with a longer bound cannot run on it. They are left
+        out by name: in the output, in the table and in the JSON ("left_out"), never as equal, and
+        a run that compares nothing else fails.
 """
 
 from __future__ import annotations
@@ -110,6 +118,8 @@ PLAN_TOTALS = {
     ("collab", 3): 1_257_799_573,
 }
 BATCH_LINE = re.compile(r"^deletions=(\d+) insertions=(\d+)$", re.M)
+ENGINE_LINE = re.compile(r"^engine_used=(\S+)$", re.M)  # printed when --cuda-engine is given
+LEAN_MAX_LENGTH = 5  # the longest cycles that the lean engine of cycle_count counts
 
 
 @dataclass(frozen=True)
@@ -611,6 +621,14 @@ def export_main(argv: list[str]) -> int:
 # --- compare -------------------------------------------------------------------------------------
 
 
+def left_out(meta: dict, config: str) -> str | None:
+    """Why a configuration cannot run a case at all (None: it can)."""
+    k = meta["max_cycle_length"]
+    if config == "cuda:lean" and k > LEAN_MAX_LENGTH:
+        return f"left out (k = {k}, the lean engine counts up to {LEAN_MAX_LENGTH})"
+    return None
+
+
 def replay(exe: Path, golden: Path, meta: dict, config: str, datasets: Path, tmp: Path) -> list:
     """Replay one case with dyng-compat-cycle-enum; the list of problems (empty: equal)."""
     backend, _, option = config.partition(":")
@@ -622,6 +640,8 @@ def replay(exe: Path, golden: Path, meta: dict, config: str, datasets: Path, tmp
         args += ["--scope", "resident"]
     elif backend == "cuda" and option == "int64":
         args += ["--edge-type", "int64"]
+    elif backend == "cuda" and option == "lean":
+        args += ["--cuda-engine", "lean"]
     bad = []
     tmp.mkdir(parents=True, exist_ok=True)
     if meta["task"] == "update":
@@ -652,6 +672,11 @@ def replay(exe: Path, golden: Path, meta: dict, config: str, datasets: Path, tmp
         batch = tmp / "batch.txt"
         if not batch.is_file() or batch.read_bytes() != (golden / "batch.txt").read_bytes():
             bad.append("batch.txt differs")
+        if option == "lean":
+            engine = ENGINE_LINE.search(proc.stderr)
+            if engine is None or engine.group(1) != "lean":
+                ran = engine.group(1) if engine else "not named"
+                bad.append(f"the engine that ran is {ran}, not lean")
     return bad
 
 
@@ -673,7 +698,8 @@ def compare_main(argv: list[str]) -> int:
     p.add_argument(
         "--configs",
         default=f"sequential,openmp:4,openmp:{THREADS}",
-        help="list of sequential, openmp[:threads], cuda[:resident|:int64]",
+        help="list of sequential, openmp[:threads], cuda[:resident|:int64|:lean] (cuda:lean: the "
+        f"lean engine; cases with k > {LEAN_MAX_LENGTH} are listed as left out)",
     )
     p.add_argument("--cases", default="", help="restrict to these cases or groups (comma list)")
     p.add_argument("--full", action="store_true", help="also replay heavy cases sequentially")
@@ -708,11 +734,12 @@ def compare_main(argv: list[str]) -> int:
         ok = (
             (backend == "sequential" and not option)
             or (backend == "openmp" and (not option or option.isdigit()))
-            or (backend == "cuda" and option in ("", "resident", "int64"))
+            or (backend == "cuda" and option in ("", "resident", "int64", "lean"))
         )
         if not ok:
             p.error(
-                f"--configs: '{c}' is not sequential, openmp[:<threads>] or cuda[:resident|:int64]"
+                f"--configs: '{c}' is not sequential, openmp[:<threads>] or "
+                "cuda[:resident|:int64|:lean]"
             )
     if not configs:
         p.error("--configs selects no configuration")
@@ -735,6 +762,7 @@ def compare_main(argv: list[str]) -> int:
     work = Path(tempfile.mkdtemp(prefix="dyng-compare-cc-", dir=scratch / "runs"))
     exe = args.exe.resolve()
     results: dict[tuple[str, str], list | None] = {}
+    omitted: dict[tuple[str, str], str] = {}  # the cases a configuration cannot run, and why
 
     def job(case: str, config: str) -> tuple[str, str, list, float]:
         t0 = time.monotonic()
@@ -754,7 +782,10 @@ def compare_main(argv: list[str]) -> int:
         todo = []
         for c in cases:
             for cfg in configs:
-                if cfg == "sequential" and metas[c]["heavy"] and not args.full:
+                if reason := left_out(metas[c], cfg):
+                    omitted[(c, cfg)] = reason
+                    print(f"{c} [{cfg}]: {reason}", flush=True)
+                elif cfg == "sequential" and metas[c]["heavy"] and not args.full:
                     results[(c, cfg)] = None  # skipped
                 elif metas[c].get("cuda_only") and not cfg.startswith("cuda"):
                     results[(c, cfg)] = None  # its prior takes minutes on the CPU
@@ -777,10 +808,20 @@ def compare_main(argv: list[str]) -> int:
     for c in cases:
         cells = []
         for cfg in configs:
+            if (c, cfg) in omitted:
+                cells.append(omitted[(c, cfg)])
+                continue
             bad = results[(c, cfg)]
             cells.append("skipped" if bad is None else ("equal" if not bad else "MISMATCH"))
         print(f"| {c} | {metas[c]['total']:,} | " + " | ".join(cells) + " |")
     compared = sum(1 for v in results.values() if v is not None)
+    left = {
+        cfg: [c for c in cases if (c, cfg) in omitted]
+        for cfg in configs
+        if any((c, cfg) in omitted for c in cases)
+    }
+    # A run whose every case was left out has shown nothing.
+    passed = not failures and (compared > 0 or not left)
     if args.json:
         doc = {
             "schema": 1,
@@ -806,7 +847,8 @@ def compare_main(argv: list[str]) -> int:
             "configs": configs,
             "matrix": {
                 c: {
-                    cfg: (
+                    cfg: omitted.get((c, cfg))
+                    or (
                         "skipped"
                         if results[(c, cfg)] is None
                         else ("equal" if not results[(c, cfg)] else results[(c, cfg)])
@@ -815,18 +857,25 @@ def compare_main(argv: list[str]) -> int:
                 }
                 for c in cases
             },
-            "passed": not failures,
+            **({"left_out": left} if left else {}),
+            "passed": passed,
         }
         args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(doc, indent=1) + "\n")
     for c, cfg, bad in failures:
         print(f"MISMATCH {c} [{cfg}]: {'; '.join(bad[:4])}")
+    for cfg, names in left.items():
+        print(f"LEFT OUT [{cfg}] (k > {LEAN_MAX_LENGTH}): {', '.join(names)}")
+    verdict = "ALL EQUAL" if passed else "NOTHING COMPARED"
+    if failures:
+        verdict = f"{len(failures)} MISMATCHES"
     print(
-        f"\n{'ALL EQUAL' if not failures else f'{len(failures)} MISMATCHES'}: {compared} replays "
+        f"\n{verdict}: {compared} replays "
         f"({len(cases)} cases x {len(configs)} configurations, "
-        f"{len(results) - compared} skipped)"
+        f"{len(results) - compared} skipped"
+        f"{f', {len(omitted)} left out' if omitted else ''})"
     )
-    return 0 if not failures else 1
+    return 0 if passed else 1
 
 
 def main() -> int:

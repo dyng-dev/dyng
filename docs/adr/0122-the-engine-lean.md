@@ -4,8 +4,9 @@
   approvals log). `dyng::engine::lean` joins a frozen enumeration and becomes a public option of six
   algorithms, and names are the author's decision (GOVERNANCE.md, "Delegation of technical ADRs").
   So is item 9, how ADR 0024 is read while the lean engines land: it concerns a protocol. The other
-  items are technical.
-- **Date:** 2026-12-22
+  items are technical. The amendment of 2026-12-25 ("What the first lean engine showed", at the end) is
+  proposed with the pull request of that engine, and its merge accepts it.
+- **Date:** 2026-12-22 (amended 2026-12-25)
 - **Deciders:** S M Shovan (the name and item 9); the rest prepared by the AI assistant
 - **Builds on:** ADR 0017 (engine selection before any change), ADR 0026 (the engine choice and
   `engine::operators`), ADR 0022 (the conformance kit), ADR 0024 (dynG against dynG), ADR 0020 (the
@@ -181,3 +182,38 @@ avoid.
   the rows do not hold. This is right for a batch that only deletes or only inserts. For a mixed
   batch it loses edges without a word, and for an edge that is deleted and inserted again it denies
   an edge that both graphs have.
+
+## Amendment of 2026-12-25: what the first lean engine showed
+
+`cycle_count` has the first lean engine (cuda, cycles of up to 5 vertices). Two sentences above do
+not fit it as they stand, and two rules were missing.
+
+1. **"Trades time for memory" (item 1) is not part of what the name promises.** The property is that
+   an engine stores no derived rows *between* updates. During an update the lean engine of
+   `cycle_count` collects in-neighbours, and at a bound of 5 it makes the in-rows of the whole graph
+   as scratch. So its scratch memory is that of the fused engine or more, never less, and it is
+   often faster and sometimes slower (`docs/algorithms/cycle_count.md`, Sections 4 and 5).
+   `automatic` still never picks a lean engine: which of the two costs less, in time or in memory,
+   is a question per algorithm, bound and batch, and its page answers it. The texts that carried the
+   sentence (the changelog, the update model, the framework page) now say this.
+2. **A limit can depend on the batch (item 3).** `cycle_count` learns the length that it has to
+   count from the vertices that the batch names, so it refuses in `normalize` and not in
+   `begin_update`. That is before the commit too, and the graph and every result stay as they were.
+3. **A lean engine is a kernel group of its own**, `<algo>_lean` (ADR 0109 part B, which has one
+   group per algorithm). A group is loaded as a whole when a process first uses one of its kernels.
+   With the lean kernels in the group of `cycle_count`, every process that counts cycles on cuda
+   loaded 159 kernels instead of 70, also with the fused engine, which took about 3.5 ms more, once
+   per process. Now a process loads them when it computes a result for the lean engine, or at its
+   first lean update. The test
+   `KernelGroupsOfCycleCount.OnlyAnUpdateWithTheLeanEngineLoadsItsKernels` checks it.
+4. **A new engine does not move the code of the others within a cache line.** The linker puts the
+   cold code and the start-up code of all objects in front of the ordinary code of the library. So
+   the objects of the lean engine moved the unchanged code of the graph reader, the graph and the
+   other algorithms by 32 bytes modulo 64. In the golden case `update/DD_k4_25000_25000_s1` on
+   OpenMP, making the random batch then took 48.1 ms instead of 46.4 ms. The object
+   `cpp/src/core/code_start.cpp` is linked first and puts the start of the ordinary code on a
+   64-byte boundary, where it was by chance before; with it the batch took 46.6 ms. The reader took
+   7 to 8 % more micro-operations from the slow decoder and takes as many as before with the object,
+   but its time did not differ measurably. This is not one of the alignment flags that the roadmap
+   defers: every other object file is the same with and without it. Code behind an object that
+   changes its size still moves. The test `code_start` looks at the library.
