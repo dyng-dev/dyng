@@ -131,11 +131,16 @@ struct test_traits<tags::cycle_count> {
         },
     };
   }
-  /// C8: host synchronizations of the update's algorithm work on CUDA (the staging of the change
-  /// lists without set semantics, the item counts of the delete phase on G_t and of the insert
-  /// phase on G_{t+1}, the copy of both histograms).
-  static std::int64_t host_sync_budget(backend b) {
-    return b == backend::cuda ? 4 : 0;
+  /// C8: host synchronizations of the update's algorithm work on CUDA, by the engine that ran. Both
+  /// have the staging of the change lists without set semantics and the copy of both histograms.
+  /// The fused engine reads the item counts of the delete phase on G_t and of the insert phase on
+  /// G_{t+1}; the lean engine, at this bound, for each of its two passes the number of its pairs and
+  /// the numbers of what lies behind them.
+  static std::int64_t host_sync_budget(backend b, const stats& s) {
+    if (b != backend::cuda) {
+      return 0;
+    }
+    return s.engine_used == engine::lean ? 6 : 4;
   }
 };
 

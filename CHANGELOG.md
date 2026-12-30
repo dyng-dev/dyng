@@ -10,17 +10,36 @@ Before 0.1.0 anything may change.
 
 ### Added
 
+- `cycle_count` has a lean engine on the cuda backend (`cuda_engine = engine::lean`, Python
+  `cuda_engine="lean"`, command line `--cuda-engine lean`). It updates the histogram by joining the
+  neighbour lists at the changed edges instead of searching paths, and gives the counts of the fused
+  engine. Which of the two is faster depends on the graph, the bound and the batch: `lean` gains
+  most at a bound of 4 or 5 on graphs with many paths through the changed edges. It is mostly slower
+  at a bound of 3, and can be slower for small batches at a bound of 5 and where few paths leave a
+  changed edge. It keeps nothing in the graph or the result between updates, but its scratch memory
+  during an update is that of the fused engine or more; it comes from the workspace pool. Its
+  kernels are a kernel group of their own, which only a call with this option loads. It counts
+  cycles of up to 5 vertices: with a larger effective bound, or without a bound on a graph of more
+  than 5 vertices, `compute()` and `update()` throw `not_supported_error` (Python:
+  `NotSupportedError`) before anything changes. `compute()` runs the same static count with both
+  engines, and `engine::automatic` still means the fused engine (docs/algorithms/cycle_count.md,
+  Sections 4 to 6).
+- `dyng-compat-cycle-enum --cuda-engine automatic|fused|operators|lean`, which also prints the
+  engine that ran in an update (`engine_used=` on standard error). `parity/compare.py cycle_count`
+  takes the configuration `cuda:lean`: it replays the goldens with that engine, requires that it
+  ran, and lists the cases above 5 vertices as left out. `parity/cycle_count_perf.py run` takes
+  `--cuda-engine`. Without the options the programs do what they did.
 - `dyng::engine::lean`, a fourth value of `enum class engine`, and its name `"lean"`: Python's
   `cuda_engine="lean"` in the `Options` of `sssp`, `mosp`, `cycle_count`, `triad_count`,
   `label_propagation` and `hyper_sssp`, and `--cuda-engine lean` on the command line. It is the
-  name for an engine that stores no derived rows and trades time for memory; it gives the results
-  of the other engines. **No algorithm has one yet**: on the cuda backend `compute()` and
-  `update()` throw `not_supported_error` (Python: `NotSupportedError`) before anything changes,
-  with a message that names the engines that exist, and so does `mosp::result::from_arrays()`,
-  which solves the combined graph. The host backends ignore the option, as before, and
-  `engine::automatic` never chooses it. This changes a frozen declaration, `enum class engine`: the
-  value is appended, so the other values, the defaults and every existing call keep their meaning;
-  a `switch` over the engines without a `default` gets a compiler warning.
+  name for an engine that stores no derived rows between updates; it gives the results of the other
+  engines. **Only `cycle_count` has one**: in the other algorithms `compute()` and `update()` on
+  the cuda backend throw `not_supported_error` (Python: `NotSupportedError`) before anything
+  changes, with a message that names the engines that exist, and so does
+  `mosp::result::from_arrays()`, which solves the combined graph. The host backends ignore the
+  option, as before, and `engine::automatic` never chooses it. This changes a frozen declaration,
+  `enum class engine`: the value is appended, so the other values, the defaults and every existing
+  call keep their meaning; a `switch` over the engines without a `default` gets a compiler warning.
 - The framework's third pair of engine hooks, `enact_lean` and `compute_lean` (stage
   `<algo>.enact_lean`), and the conformance kit's comparison of a lean engine with the fused one
   (C4) and its budget (C8). Both are internal (docs/developer/framework.md, conformance.md).
@@ -28,8 +47,8 @@ Before 0.1.0 anything may change.
   neighbour ids, the mark a running batch puts on an entry, and two searches in a sorted row, over
   any storage that has these members (ADR 0122). A reader says which graph it wants: the one before
   the batch, the one after it, or the edges the batch leaves alone; a graph that the rows of the
-  running pass cannot show does not compile. Internal; no engine uses it yet, and the existing
-  engines keep their own readers.
+  running pass cannot show does not compile. Internal; the lean engine of `cycle_count` reads
+  through it, and the other engines keep their own readers.
 - Internal, the base of multi-GPU support (ADR 0131): parts, which are what one GPU does in a run on
   several, and of which several may share one card (`cpp/src/framework/parts.hpp`), and the views through
   which their kernels reach each other's memory (`part_access.cuh`). With them come the conformance
@@ -46,6 +65,10 @@ Before 0.1.0 anything may change.
   algorithms and `label_propagation` did not check the value, which fell through to the operators
   engine. `label_propagation::compute()` still does not check it: it runs the same kernel for every
   engine.
+- The ordinary code of the shared library starts on a 64-byte boundary, whatever the linker puts in
+  front of it (`cpp/src/core/code_start.cpp`, linked first; the test `code_start`), so a new engine
+  no longer moves the unchanged code of the others within a cache line. Internal; no other object
+  file changes (ADR 0122, amendment).
 - `VERSION` is 0.5.0.dev0, the development version after the 0.4.0 release.
 - The documented `find_package(dyng 0.5 REQUIRED)` (README.md, docs/getting_started/install.md and
   the tutorial's Op consumer `ci/consumer/op.CMakeLists.txt`) follows the development version,

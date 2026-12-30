@@ -57,9 +57,14 @@ class Options:
             graphs. On cuda the effective bound must be at most 64.
         method: ``"johnson"``.
         mode: ``"simple"``.
-        cuda_engine: ``"automatic"`` or ``"fused"``; ignored by the host backends. On cuda
-            ``"operators"`` and ``"lean"`` raise :class:`~dyng.NotSupportedError` (cycle_count
-            has no operators engine, and no lean engine, one that stores no derived rows, yet).
+        cuda_engine: ``"automatic"``, ``"fused"`` or ``"lean"``; ignored by the host backends.
+            ``"lean"`` updates by joining neighbour lists instead of searching paths, with the
+            same counts; ``"automatic"`` never chooses it. Which of the two is faster depends on
+            the graph, the bound and the batch, and ``"lean"`` never needs less device memory
+            during an update. It counts cycles of up to 5 vertices: on
+            cuda a larger effective bound (``max_length``, or the number of vertices if that is
+            smaller or there is no bound) raises :class:`~dyng.NotSupportedError` before anything
+            changes. ``"operators"`` raises it always (cycle_count has no operators engine).
         scheduler: ``"work_queue"`` or ``"naive"`` (cuda only).
         work_items: ``"automatic"``, ``"roots"``, ``"edges"`` or ``"two_hop"`` (cuda only).
     """
@@ -102,7 +107,8 @@ class Stats:
         frontier_visits: Change edges searched (deletions + insertions).
         fallback_used: Always False.
         converged: Always True.
-        engine_used: ``"operators"`` on the host backends, ``"fused"`` on cuda.
+        engine_used: ``"operators"`` on the host backends; on cuda ``"fused"``, or ``"lean"`` if
+            the option asks for it.
         batch: What applying the batch did to the graph.
         deletions: Edges of the net change that were deleted.
         insertions: Edges of the net change that were inserted.

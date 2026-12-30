@@ -48,9 +48,21 @@
  * cycle_count.reset, cycle_count.count and cycle_count.finalize. The framework still owns
  * normalize and the subtraction on G_t (count(-) on the resident device graph, the delete phase),
  * the commit, the stats and the checks.
+ *
+ * options::cuda_engine = engine::lean chooses the lean engine (lean_engine.hpp) for update() on
+ * cuda. It takes the same change lists and the same marks as the fused engine, and its two passes
+ * are count(-) and enact_lean (cycle_count.enact_lean), with the sub-stages cycle_count.lean_plan,
+ * cycle_count.lean_marks, cycle_count.lean_scan, cycle_count.lean_gather, cycle_count.lean_in_rows
+ * and cycle_count.lean_count inside. If it scans the graph for the in-neighbours of the changed
+ * sources, it does so once, in count(-), for both passes; at a bound of 5 each pass makes the
+ * in-rows of its graph as scratch instead. compute_lean runs the static counters, which store
+ * nothing in the result. The engine counts lengths of up to cycle_count_lean_max_length. A longer
+ * bound is refused in normalize and not in begin_update, because the bound depends on the vertices
+ * after the batch; that is before the commit, so nothing has changed (ADR 0122, amendment).
  */
 #pragma once
 
+#include "algorithms/cycle_count/lean_engine.hpp"
 #include "framework/budgets.hpp"
 #include "framework/context.hpp"
 #include "framework/frontier.hpp"
@@ -90,6 +102,8 @@ struct cycle_count_state {
   std::uint64_t version = 0;          ///< graph version matched
   std::uint64_t graph_state = 0;      ///< state identifier of the graph matched (graph_impl)
   bool poisoned = false;              ///< a failed update left the histogram inconsistent
+  cycle_count_lean_knobs lean_knobs;  ///< internal knobs of the lean engine (clone() copies them)
+  cycle_count_lean_counters lean_counters;  ///< what the last update of the lean engine did
 };
 
 /**
@@ -670,6 +684,7 @@ class cycle_count_problem final
   using frontier = framework::internal_frontier;                     ///< frontiers are internal
   using workspace_type = cycle_count_workspace<vertex_t>;            ///< the host scratch
   using cuda_workspace_type = cycle_count_cuda_workspace<edge_t>;    ///< the device scratch
+  using lean_workspace_type = cycle_count_lean_workspace<edge_t>;    ///< the lean engine's scratch
 
   /**
    * @brief The problem of one update of `r`.
@@ -738,6 +753,8 @@ class cycle_count_problem final
    *        lists under as_sets).
    * @throws invalid_argument_error for a malformed batch, or on cuda a bound after the batch
    *         above 64.
+   * @throws not_supported_error with engine::lean on cuda for a bound after the batch above
+   *         cycle_count_lean_max_length.
    */
   void normalize(framework::context& ctx, old_graph g, const requested& batch);
 
@@ -769,12 +786,13 @@ class cycle_count_problem final
    */
   void finalize(framework::context& ctx, stats_type& stats);
 
-  // ---- Tier B (cuda), on G_{t+1} ---------------------------------------------------------------
+  // ---- Tier B and the lean engine (cuda), on G_{t+1} -------------------------------------------
 
   /**
-   * @brief The engine of the call: engine::fused (the ported CUDA kernels) on the CUDA backend,
-   *        engine::operators (the Tier A hooks) on the host backends. begin_update and compute()
-   *        have already rejected options::cuda_engine = engine::operators on cuda.
+   * @brief The engine of the call: on the CUDA backend engine::lean if the options name it and
+   *        engine::fused (the ported CUDA kernels) otherwise, engine::operators (the Tier A hooks)
+   *        on the host backends. begin_update and compute() have already rejected
+   *        options::cuda_engine = engine::operators on cuda.
    * @return The engine.
    */
   [[nodiscard]] engine select_engine(framework::context& ctx) const noexcept;
@@ -784,7 +802,9 @@ class cycle_count_problem final
    *        C8): once reserved, no allocation, and at most four host synchronizations on CUDA
    *        (the staging of the change lists without set semantics, the item counts of the delete
    *        phase on G_t and of the insert phase on G_{t+1}, and the copy of both histograms) and
-   *        none on the host backends.
+   *        none on the host backends. The lean engine has cycle_count_lean_host_syncs(), and what
+   *        the update recorded on top: repeated scans, and further groups of sources, chunks of
+   *        pairs and tables.
    * @return The budget (checked by the update enactor in DYNG_DEBUG_BUDGETS builds).
    */
   [[nodiscard]] framework::budget algorithm_budget(framework::context& ctx) const noexcept;
@@ -797,6 +817,16 @@ class cycle_count_problem final
    */
   void enact_fused(framework::context& ctx, new_graph g, const applied& applied, stats_type& stats);
 
+  /**
+   * @brief cycle_count.enact_lean: the insertion pass of the lean engine on the resident G_{t+1}
+   *        (cycle_count.lean_marks if the graph brings no marks, cycle_count.lean_in_rows at a
+   *        bound of 5, cycle_count.lean_count; a scan of G_{t+1} for the changed sources only on
+   *        the path scan_per_pass) and the copy of both histograms, then the signed delta
+   *        (cycle_count.finalize).
+   * @throws internal_error, capacity_error as finalize; cuda_error.
+   */
+  void enact_lean(framework::context& ctx, new_graph g, const applied& applied, stats_type& stats);
+
   // ---- compute(), static enactor ---------------------------------------------------------------
 
   /// cycle_count.reset: the zero histogram of the bound.
@@ -805,6 +835,10 @@ class cycle_count_problem final
   /// cycle_count.enact_fused (cuda): the static counters on the resident graph
   /// (cycle_count_cuda_compute, with its sub-stages reset, count and finalize).
   void compute_fused(framework::context& ctx, new_graph g, stats_type& stats);
+
+  /// cycle_count.enact_lean (cuda): the same static counters (they keep nothing in the result).
+  /// Loads the kernels of the lean engine too, so that the first update() does not.
+  void compute_lean(framework::context& ctx, new_graph g, stats_type& stats);
 
  private:
   /// One host phase: the OpenMP phase with more than one thread, the sequential phase otherwise
@@ -815,6 +849,14 @@ class cycle_count_problem final
   void fill_counts(stats_type& stats) const;
   /// CUDA, count(-): the change lists on the device and the delete phase on the resident G_t.
   void count_minus_cuda(framework::context& ctx, const container_type& g);
+  /// CUDA, count(-) of the lean engine: the change lists, the plan, the scan and the deletion pass
+  /// on G_t.
+  void count_minus_lean(framework::context& ctx, const container_type& g);
+  /// CUDA, count(-) of both engines: lease the device scratch and put the change lists on the
+  /// device (device_changes_).
+  void lease_device_changes(framework::context& ctx);
+  /// CUDA: drop the lengths past the bound after the batch from both histograms.
+  void clip_to_bound_after();
 
   cycle_count::result* result_ = nullptr;         ///< update(): the result
   cycle_count_state* state_ = nullptr;            ///< its state (begin_update) or compute()'s
@@ -825,6 +867,7 @@ class cycle_count_problem final
   std::int64_t bound_before_ = 2;                 ///< the histogram bound of G_t
   std::int64_t bound_after_ = 2;                  ///< the histogram bound of G_{t+1}
   std::int64_t device_length_ = 2;                ///< cuda: the bound of the device phases
+  std::int64_t vertices_after_ = 0;               ///< cuda: every id in the lists is below it
   const normalized_batch<vertex_t>* normalized_ = nullptr;  ///< the framework's Step 0, if any
   /// cuda under as_sets: the engine reads the framework's lists (no copy in the workspace).
   bool lists_shared_ = false;
@@ -834,6 +877,8 @@ class cycle_count_problem final
   cycle_device_graph<edge_t> device_graph_;        ///< cuda compute(): the graph
   std::optional<workspace_pool::lease<workspace_type>> ws_;            ///< the host scratch
   std::optional<workspace_pool::lease<cuda_workspace_type>> cuda_ws_;  ///< the device scratch
+  std::optional<workspace_pool::lease<lean_workspace_type>> lean_ws_;  ///< lean: its scratch
+  cycle_count_lean_update lean_;                                       ///< lean: the update
 };
 
 /**

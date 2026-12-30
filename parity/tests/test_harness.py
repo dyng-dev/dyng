@@ -521,6 +521,135 @@ def test_cycle_count_cases_and_histograms() -> None:
     assert g.backend_args(g.SET_CUDA)[:2] == ["--backend", "cuda"]
 
 
+def cycle_count_corpus(tmp_path: Path, monkeypatch, cases: dict[str, dict]):
+    """The goldens module on a small corpus of its own under tmp_path, and its compare options."""
+    g = load("parity/cycle_count_goldens.py")
+    toml = "[sets.cycle_count_cuda]\nnum_cases = 0\nnum_files = 0\nmanifest_sha256 = 'x'\n"
+    toml += "[sets.cycle_count_cuda.cases]\n" + "".join(f"'{c}' = {{}}\n" for c in cases)
+    (tmp_path / "parity").mkdir()
+    (tmp_path / "parity" / "goldens.toml").write_text(toml)
+    monkeypatch.setattr(g, "REPO", tmp_path)
+    (tmp_path / "runs").mkdir()
+    monkeypatch.setenv("DYNG_SCRATCH", str(tmp_path))
+    golden = tmp_path / "goldens"
+    for rel, meta in cases.items():
+        (golden / rel).mkdir(parents=True)
+        (golden / rel / "histogram.csv").write_text(f"{rel}\n")
+        (golden / rel / "batch.txt").write_text("- 0 1\n")
+        full = {"dataset": "d.txt", "total": 1, "heavy": False, **meta}
+        (golden / rel / "case.json").write_text(json.dumps(full))
+    (golden / "MANIFEST.sha256").write_text("")
+    return g, ["--goldens", str(golden), "--set", "cycle_count_cuda", "--skip-verify"]
+
+
+def fake_cycle_enum(path: Path, golden: Path, engine_line: str) -> Path:
+    """A program that writes what the goldens say; engine_line is Python for the engine it names."""
+    path.write_text(
+        f"#!{sys.executable}\n"
+        "import pathlib, sys\n"
+        "a = sys.argv[1:]\n"
+        "k = a[a.index('--max-cycle-length') + 1]\n"
+        "update = '--task' in a\n"
+        "case = f'update/u_k{k}' if update else f'count/c_k{k}'\n"
+        f"case = pathlib.Path({str(golden)!r}) / case\n"
+        "engine = a[a.index('--cuda-engine') + 1] if '--cuda-engine' in a else None\n"
+        "if engine == 'lean' and int(k) > 5:\n"
+        "    sys.exit('too long for the lean engine')\n"
+        "if update:\n"
+        "    out = pathlib.Path(a[a.index('--write-batch') + 1])\n"
+        "    out.write_bytes((case / 'batch.txt').read_bytes())\n"
+        "    print('deletions=1 insertions=0', file=sys.stderr)\n"
+        f"    named = {engine_line}\n"
+        "    if named:\n"
+        "        print(f'engine_used={named}', file=sys.stderr)\n"
+        "sys.stdout.write((case / 'histogram.csv').read_text())\n"
+    )
+    path.chmod(0o755)
+    return path
+
+
+UPDATE_CASE = {
+    "task": "update",
+    "deletions_requested": 1,
+    "insertions_requested": 0,
+    "deletions": 1,
+    "insertions": 0,
+    "seed": 1,
+}
+
+
+def test_cycle_count_lean_config_leaves_long_cycles_out_by_name(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    cases = {
+        "count/c_k5": {"task": "count", "max_cycle_length": 5},
+        "count/c_k6": {"task": "count", "max_cycle_length": 6},
+        "update/u_k4": {**UPDATE_CASE, "max_cycle_length": 4},
+        "update/u_k7": {**UPDATE_CASE, "max_cycle_length": 7},
+    }
+    g, base = cycle_count_corpus(tmp_path, monkeypatch, cases)
+    exe = fake_cycle_enum(tmp_path / "exe", tmp_path / "goldens", "engine")
+    record = tmp_path / "record.json"
+    args = [*base, "--exe", str(exe), "--configs", "cuda,cuda:lean", "--json", str(record)]
+    assert g.compare_main(args) == 0
+    out = capsys.readouterr().out
+    assert "count/c_k6 [cuda:lean]: left out (k = 6, the lean engine counts up to 5)" in out
+    assert "LEFT OUT [cuda:lean] (k > 5): count/c_k6, update/u_k7" in out
+    assert "ALL EQUAL: 6 replays (4 cases x 2 configurations, 0 skipped, 2 left out)" in out
+    doc = json.loads(record.read_text())
+    assert doc["passed"] and doc["left_out"] == {"cuda:lean": ["count/c_k6", "update/u_k7"]}
+    assert doc["matrix"]["count/c_k5"] == {"cuda": "equal", "cuda:lean": "equal"}
+    assert doc["matrix"]["update/u_k4"] == {"cuda": "equal", "cuda:lean": "equal"}
+    assert doc["matrix"]["count/c_k6"]["cuda"] == "equal"
+    for case in ["count/c_k6", "update/u_k7"]:
+        assert doc["matrix"][case]["cuda:lean"].startswith("left out (k = "), case
+    # Without the configuration nothing of this appears.
+    assert g.compare_main([*args[:-3], "cuda", "--json", str(record)]) == 0
+    out = capsys.readouterr().out
+    assert "ALL EQUAL: 4 replays (4 cases x 1 configurations, 0 skipped)" in out
+    assert "left_out" not in json.loads(record.read_text())
+    # A run that has left everything out has compared nothing: it does not pass.
+    assert g.compare_main([*args, "--configs", "cuda:lean", "--cases", "c_k6"]) == 1
+    assert "NOTHING COMPARED: 0 replays" in capsys.readouterr().out
+    assert not json.loads(record.read_text())["passed"]
+
+
+@pytest.mark.parametrize(
+    ("engine_line", "ran"), [("None", "not named"), ("engine and 'fused'", "fused")]
+)
+def test_cycle_count_lean_config_needs_the_lean_engine(
+    tmp_path: Path, monkeypatch, capsys, engine_line: str, ran: str
+) -> None:
+    # The histogram is right in both cases, but another engine computed it.
+    cases = {
+        "count/c_k4": {"task": "count", "max_cycle_length": 4},
+        "update/u_k4": {**UPDATE_CASE, "max_cycle_length": 4},
+    }
+    g, base = cycle_count_corpus(tmp_path, monkeypatch, cases)
+    exe = fake_cycle_enum(tmp_path / "exe", tmp_path / "goldens", engine_line)
+    args = [*base, "--exe", str(exe), "--configs"]
+    assert g.compare_main([*args, "cuda:lean"]) == 1
+    out = capsys.readouterr().out
+    assert f"MISMATCH update/u_k4 [cuda:lean]: the engine that ran is {ran}, not lean" in out
+    assert "count/c_k4 [cuda:lean]: equal" in out
+    assert g.compare_main([*args, "cuda,cuda:resident"]) == 0
+
+
+def test_cycle_count_configs_are_checked(tmp_path: Path) -> None:
+    (tmp_path / "MANIFEST.sha256").write_text("")
+    base = [sys.executable, REPO / "parity/compare.py", "cycle_count", "--goldens", tmp_path]
+    for config in ["cuda:fused", "openmp:lean", "sequential:lean", "lean"]:
+        bad = subprocess.run(
+            [*base, "--exe", sys.executable, "--configs", config], capture_output=True, text=True
+        )
+        assert bad.returncode == 2 and "cuda[:resident|:int64|:lean]" in bad.stderr, config
+    # The long cases of the CUDA set, which cuda:lean leaves out, are these two.
+    g = load("parity/cycle_count_goldens.py")
+    long = [c.rel for c in g.cuda_cases() if g.left_out({"max_cycle_length": c.k}, "cuda:lean")]
+    assert long == ["count/DD_k6", "count/DD_k7"]
+    assert not any(g.left_out({"max_cycle_length": 7}, c) for c in ["cuda", "cuda:resident"])
+
+
 def test_cycle_count_section_survives_both_writers(tmp_path: Path, monkeypatch) -> None:
     g = load("parity/cycle_count_goldens.py")
     toml = tmp_path / "parity" / "goldens.toml"
@@ -627,6 +756,115 @@ def test_cycle_count_cuda_extra_processes() -> None:
     }
     assert out["update_chain_worst[resident]"]["ratio"] == pytest.approx(0.47)
     assert out["update_chain_steady[resident]"]["within_gate"]
+
+
+def perf_cuda_run(tmp_path: Path, monkeypatch, options: list[str], names: str) -> tuple:
+    """`perf_ab.py cycle_count run --backend cuda` with processes that are only recorded: (exit
+    status, the commands of the first round, the JSON). names: what a port process names as the
+    engine that ran."""
+    import contextlib
+
+    perf = load("parity/cycle_count_perf.py")
+    commands: list[list[str]] = []
+
+    def monitored(monitor, cmd: list, env: dict) -> tuple:
+        cmd = [str(c) for c in cmd]
+        commands.append(cmd)
+        if "--timing" in cmd:
+            Path(cmd[cmd.index("--timing") + 1]).write_text("kind,name,value\n")
+        err = "deletions=1 insertions=1\nupdate_seconds=0.02\n"
+        err += f"engine_used={names}\n" if "--cuda-engine" in cmd else ""
+        err += "RESULT task=update " + " ".join(f"{k}=1.0" for k in perf.PORT_REPORT[:10])
+        return 1.0, "h\n", err + " chain_ms=1.0,1.0 chain_match=yes\n", {"reasons": []}
+
+    class Clocks:
+        pid, locked, record = None, False, {"mode": "none"}
+
+        def __init__(self, *args) -> None: ...
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args) -> None: ...
+
+    build = {"parity_preset": True}
+    monkeypatch.setattr(perf, "monitored", monitored)
+    monkeypatch.setattr(perf, "gpu_summary", lambda windows, scopes: {})
+    monkeypatch.setattr(perf.perf_ab, "SCRATCH", tmp_path)
+    monkeypatch.setattr(perf.perf_ab, "port_build", lambda exe, backend: build)
+    monkeypatch.setattr(perf.perf_ab, "build_reference", lambda name: None)
+    monkeypatch.setattr(perf.perf_ab, "reference_copy", lambda name: tmp_path / "ref")
+    monkeypatch.setattr(perf.perf_ab, "driver_versions", lambda: {})
+    monkeypatch.setattr(perf.perf_ab, "ClockLock", Clocks)
+    monkeypatch.setattr(
+        perf.perf_ab, "perf_lock", lambda path, timeout, none: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        perf.perf_ab, "MachineMonitor", lambda *a, **k: contextlib.nullcontext(None)
+    )
+    (tmp_path / "runs").mkdir(exist_ok=True)
+    data = tmp_path / "data" / "DD"
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "DD_A.txt").write_text("1, 2\n")
+    record = tmp_path / "perf.json"
+    argv = ["run", "--exe", str(tmp_path / "port"), "--backend", "cuda", "--runs", "5"]
+    argv += ["--cases", "DD_k4_1000_1000_s1", "--datasets", str(data.parent)]
+    argv += ["--update-events", "all", "--chain", "2", "--json", str(record), *options]
+    status = perf.main(argv)
+    return status, commands[3:8], json.loads(record.read_text())
+
+
+def test_cycle_count_perf_gives_the_engine_to_the_port_only(tmp_path: Path, monkeypatch) -> None:
+    status, plain, doc = perf_cuda_run(tmp_path, monkeypatch, [], "")
+    assert status == 0 and doc["protocol"]["cuda_engine"] is None
+    case = ["--input", str(tmp_path / "data/DD/DD_A.txt"), "--max-cycle-length", "4"]
+    case += ["--task", "update", "--deletes", "1000", "--inserts", "1000", "--batch-seed", "1"]
+    case += ["--backend", "cuda", "--cuda-device", "0"]
+    timing = plain[1][-1]
+    port, original = str(tmp_path / "port"), str(tmp_path / "ref/build/cycle-enum")
+    # The command lines of every earlier record: one round of the default protocol.
+    assert plain == [
+        [original, *case],
+        [port, *case, "--scope", "original", "--timing", timing],
+        [port, *case, "--scope", "resident", "--timing", timing],
+        [port, *case, "--scope", "resident", "--chain", "2", "--timing", timing],
+        [port, *case, "--report-timing", "--scope", "original", "--timing", timing],
+    ]
+    status, lean, doc = perf_cuda_run(tmp_path, monkeypatch, ["--cuda-engine", "lean"], "lean,lean")
+    assert status == 0 and doc["protocol"]["cuda_engine"] == "lean"
+    engine = ["--cuda-engine", "lean"]
+    assert lean[0] == plain[0]  # side A never gets the option
+    for with_engine, without in zip(lean[1:], plain[1:], strict=True):
+        end = len(case) + 1
+        assert with_engine[:end] == without[:end] and with_engine[end : end + 2] == engine
+        assert with_engine[end + 2 : -1] == without[end:-1]
+    # A port baseline is side A too: the same binary with another engine.
+    options = ["--cuda-engine", "lean", "--baseline-kind", "port", "--baseline-label", "fused"]
+    options += ["--baseline-exe", str(tmp_path / "port"), "--scopes", "resident"]
+    (tmp_path / "port").write_text("")
+    status, ab, _ = perf_cuda_run(tmp_path, monkeypatch, options, "lean")
+    assert status == 0 and ["--cuda-engine" in c for c in ab[:4]] == [False, True, False, True]
+
+
+def test_cycle_count_perf_checks_the_engine_that_ran(tmp_path: Path, monkeypatch, capsys) -> None:
+    with pytest.raises(SystemExit, match="the engine that ran is fused, not lean"):
+        perf_cuda_run(tmp_path, monkeypatch, ["--cuda-engine", "lean"], "fused")
+    perf = load("parity/cycle_count_perf.py")
+    assert perf.engine_problem(None, True, "") is None
+    assert perf.engine_problem("lean", False, "") is None  # a count names no engine
+    assert perf.engine_problem("lean", True, "") == "the port names no engine that ran"
+    assert perf.engine_problem("lean", True, "engine_used=lean,lean\n") is None
+    assert "lean,fused" in perf.engine_problem("lean", True, "engine_used=lean,fused\n")
+    assert perf.engine_problem("automatic", True, "engine_used=fused\n") is None
+    capsys.readouterr()
+    base = ["run", "--exe", "x", "--cuda-engine", "lean"]
+    for options, message in [
+        ([], "--cuda-engine needs --backend cuda"),
+        (["--backend", "cuda", "--cases", "count"], "--cases: count/DD_k6, count/DD_k7"),
+        (["--backend", "cuda", "--cuda-engine", "warp"], "invalid choice"),
+    ]:
+        with pytest.raises(SystemExit) as refused:
+            perf.main([*base, *options])
+        assert refused.value.code == 2 and message in capsys.readouterr().err
 
 
 def test_contamination_monitor() -> None:

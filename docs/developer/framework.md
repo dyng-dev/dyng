@@ -185,15 +185,21 @@ field. The problem fills everything else in `finalize`, `enact_fused` or `enact_
   costs 20 %.
 - **The lean engine.** `enact_lean(ctx, new, applied, stats)` and `compute_lean(ctx, new, stats)`
   have the shape of the Tier B hooks and the same split of the work with the framework. A lean
-  engine stores no derived rows: it trades time for memory, so `engine::automatic` never picks it
-  and a caller asks for it by name (`engine::lean`), which the problem returns from
-  `select_engine`. It gives the results of the other engines. An aggregate-delta problem still gets
-  its `count(-)` on G_t and reads `ctx.chosen_engine() == engine::lean` there. There is no
-  `lean_available`: `begin_update` throws for an input that the lean engine cannot take, before
-  anything changes. No algorithm has a lean engine yet, so each of them refuses `engine::lean` on
-  cuda itself, with a message that names the algorithm (`detail::throw_no_lean_engine()`,
-  `cpp/src/core/engine_checks.hpp`); the framework's own refusal is behind it. The fake problems of
-  the framework's tests have one (`cpp/tests/framework/fake_problems.hpp`).
+  engine stores no derived rows between updates. What it costs in time, and what scratch memory an
+  update takes, differs by algorithm and is on the algorithm's page (cycle_count's needs as much
+  scratch as the fused engine or more), so `engine::automatic` never picks it and a caller asks for
+  it by name (`engine::lean`), which the problem returns from `select_engine`. It gives the results
+  of the other engines. Its `.cu` files are a kernel group of their own, `<algo>_lean` (ADR 0109;
+  `cpp/src/algorithms/cycle_count/CMakeLists.txt`), so a process that never asks for the engine
+  does not load its kernels; the problem loads the group in `compute_lean` and before its first
+  work in an update. An aggregate-delta problem still gets its `count(-)` on G_t and reads
+  `ctx.chosen_engine() == engine::lean` there. There is no `lean_available`: `begin_update` throws
+  for an input that the lean engine cannot take, or `normalize` if that depends on the batch,
+  before anything changes. cycle_count has a lean engine on cuda (below). Every other algorithm
+  refuses `engine::lean` on cuda itself, with a message that names the algorithm
+  (`detail::throw_no_lean_engine()`, `cpp/src/core/engine_checks.hpp`); the framework's own refusal
+  is behind it. The fake problems of the framework's tests have a lean engine too
+  (`cpp/tests/framework/fake_problems.hpp`).
 
 The enactor chooses the engine once, in `before_commit`, before the batch is applied:
 `select_engine`, with `engine::automatic` resolved through `fused_available`. If the choice is an
@@ -202,14 +208,17 @@ or the convergence policy asks for `on_limit::fallback_recompute` and the proble
 `recompute` hook, the enactor throws `not_supported_error` there, so the graph and the result stay
 unchanged (the strong guarantee of `update()`). The choice is kept for `after_commit` and every
 hook can read it through `ctx.chosen_engine()`; cycle_count's `count(-)` on G_t uses it to run
-the fused engine's own subtraction.
+the subtraction of the fused or of the lean engine.
 
 ## Rows of the lean engines
 
 A lean engine reads the rows of the graph through `cpp/src/util/row_access.cuh` and not through the
 arrays themselves (ADR 0122). It takes the *rows type* as a template parameter, so a storage with
 gaps between the rows, or with the marks inside the entries, is one more rows type and no change of
-an engine. The existing engines keep `util/device_csr.cuh` and `util/slack_rows.cuh`.
+an engine. The other engines keep `util/device_csr.cuh` and `util/slack_rows.cuh`. The lean engine of
+cycle_count is the first reader (`algorithms/cycle_count/join.cuh`): it reads the graph as
+`marked_compact_rows`, and the in-neighbours that it collects as `gathered_rows`, a rows type of its
+own with the mark inside the entry.
 
 | Member of a rows type | Meaning |
 |---|---|
@@ -239,7 +248,7 @@ graph has. Read G_t in the deletion pass and G_{t+1} in the insertion pass. Two 
 - The kept graph equals G_{t+1} only for a batch without insertions, and G_t only for a batch without
   deletions.
 
-There are two rows types. `compact_rows<id_t, offset_t>` is a compact CSR without marks: a graph that
+The header has two rows types. `compact_rows<id_t, offset_t>` is a compact CSR without marks: a graph that
 no batch changes, or all of the graph that a pass holds. It cannot tell which entries a batch changes,
 so it has no `marked()`, and asking it for the kept graph does not compile.
 `marked_compact_rows<id_t, offset_t>` adds `change_ids`, one change id or `no_change_id` per entry.
@@ -600,11 +609,15 @@ of the library.
 
 The budgets of the two algorithms: no allocation once reserved; host synchronizations 0 on the
 host backends, 1 for sssp's fused engine on CUDA (the control block), 3 + iterations + epochs for
-sssp's operators engine on CUDA (the control block after Step 1, after the first split, after each
-near-far round and after the unpack; stated after the phase, when the counts are known) and 4 for
-cycle_count on CUDA (the staging
-of the change lists when the graph has no set semantics, the item counts of the delete phase on
-G_t and of the insert phase on G_{t+1}, and the histogram copy). Before the half before the commit
+sssp's operators engine on CUDA (the control block after Step 1, after the first split, after
+each near-far round and after the unpack; stated after the phase, when the counts are known) and
+4 for the fused engine of cycle_count on CUDA (the staging of the change lists when the graph has
+no set semantics, the item counts of the delete phase on G_t and of the insert phase on G_{t+1},
+and the histogram copy). The lean engine of cycle_count has 2, 6, 8 and 6 for the bounds 2, 3, 4
+and 5 (`cycle_count_lean_host_syncs()` says for what), plus one for each scan that is repeated
+and what each further group of sources, chunk of pairs or part of a table takes. An array of pinned
+memory that a larger one replaces is a wait too, because its release waits for the stream. The run
+counts all of these, and the budget is stated after the phase. Before the half before the commit
 was measured (M3 review), cycle_count's budget was 2 and covered the insert phase only. The
 tutorial algorithms (0.2) synchronize only in `exec.read()` on cuda: `dynamic_bfs`
 `invalidation_rounds + iterations + 3` (each invalidation pass, the seed, each loop round, two in
@@ -658,12 +671,18 @@ enactors since their migration (M3; parity/results/M3.md has the log):
   `cycle_count.count_plus` and `cycle_count.finalize` in an update; `cycle_count.reset`,
   `cycle_count.count` and `cycle_count.finalize` in compute()), so every region of
   `parity/timed_regions/cycle_count.toml` reads the same stages as before.
+  With `engine::lean` (`lean_engine.hpp`) `count(-)` plans the work, collects the in-neighbours for
+  both passes and counts on G_t, and `enact_lean` counts on G_{t+1}; the stages
+  `cycle_count.lean_marks`, `lean_plan`, `lean_scan`, `lean_gather`, `lean_in_rows` and `lean_count`
+  name the parts. `normalize` refuses an effective bound above 5 vertices, which only the batch
+  completes (it can name new vertices), and `compute_lean` runs the static device counters of the
+  fused engine.
 
 | Step | sssp (host backends) | sssp (cuda) | cycle_count (host backends) | cycle_count (cuda) |
 |---|---|---|---|---|
 | framework Step 0 | `sssp.normalize` (as_sets only) | same | `cycle_count.normalize` (as_sets only) | same |
 | `begin_update` | backend, stale and poisoned checks, graph requirements, placement, engine | same | backend, stale and poisoned checks, graph requirements, placement; the host workspace lease | same, and the CUDA engine |
-| `select_engine` | `operators` (the OpenMP engine reports `fused` in `finalize`, as since M1a) | `options::cuda_engine`: `fused` with cooperative launch, else `operators` (`automatic`) | `operators` | `fused` |
+| `select_engine` | `operators` (the OpenMP engine reports `fused` in `finalize`, as since M1a) | `options::cuda_engine`: `fused` with cooperative launch, else `operators` (`automatic`) | `operators` | `fused`, or `lean` if `options::cuda_engine` asks for it |
 | `normalize` | – | – | `cycle_count.normalize`: own Step 0 (other semantics; `compute_structural_change`) or the copy of the framework's lists (as_sets) | same, plus the check that the bound after the batch fits the device counters |
 | `prepare` | `sssp.prepare`: weights, largest weight, delta, 62-bit check | same | – | – |
 | `count(-)` | – | – | `cycle_count.count_minus`: the host phase on G_t (ownership index over the deletions) | `cycle_count.count_minus`: the change lists uploaded, the device phase on the resident G_t |

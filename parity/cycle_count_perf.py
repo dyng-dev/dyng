@@ -65,7 +65,11 @@ must equal a recompute). The default cuda cases are the gate of M2b acceptance c
 (M2B_CUDA_CASES); the golden set is cycle_count_cuda. A case with more rejected rounds than
 --runs (for example a long kernel under the GPU's power cap, which cannot hold the boost lock) is
 recorded as incomplete and the run goes on with the next case; the JSON is written after every
-case.
+case. `--cuda-engine E` gives the option of that name to every process of the port (never to side
+A, which may be the same binary: `--baseline-kind port` then measures one engine against
+another). The JSON's protocol records it (null: not given, and the command lines are the ones
+without it), the program must name E as the engine that ran in every update, and the lean engine
+is refused for cases whose cycles are too long for it.
 
 `memory` records the device memory of PLAN 8.6 per case: the peak of live device allocations
 (cudaMalloc and cudaMallocAsync) of the original and of the port in both scopes, one process each
@@ -138,6 +142,7 @@ PROCESSES = ["events", "chain"]
 CHAIN_ITEM = re.compile(r"\bchain_ms=([0-9.eE+,-]+)")
 CHAIN_MATCH = re.compile(r"\bchain_match=(\w+)")
 SCOPES = ["original", "resident"]
+ENGINES = ["automatic", "fused", "operators", "lean"]  # --cuda-engine of the compat program
 # M2b acceptance criterion 4: the static kernel on DD, GitHub, Twitch (k = 4) and COLLAB (k = 3),
 # the update 25K + 25K k = 4 on DD, GitHub, Twitch and COLLAB, and DD 50K + 50K, 100K + 100K.
 M2B_CUDA_CASES = [
@@ -500,6 +505,21 @@ def monitored(monitor: perf_ab.MachineMonitor, cmd: list, env: dict) -> tuple:
     return wall, out, err, window
 
 
+def engine_problem(engine: str | None, update: bool, stderr: str) -> str | None:
+    """What is wrong with the engine a port process names with --cuda-engine (None: nothing).
+
+    Only an update names it, once per update of a --chain; `automatic` may be any engine.
+    """
+    if engine is None or not update:
+        return None
+    m = goldens.ENGINE_LINE.search(stderr)
+    if m is None:
+        return "the port names no engine that ran"
+    if engine != "automatic" and set(m.group(1).split(",")) != {engine}:
+        return f"the engine that ran is {m.group(1)}, not {engine}"
+    return None
+
+
 def scoped_regions(regions: list[dict], scope: str, process: str = "main") -> list[dict]:
     """The regions read in one port scope from one kind of port process, named
     "<region>[<scope>]"."""
@@ -569,8 +589,11 @@ def run_cuda(args: argparse.Namespace) -> int:
                     cli = [*case.cli_args(args.datasets), "--backend", "cuda", "--cuda-device", "0"]
                     report_timing = ["--report-timing"] if not case.update else []
                     a_cmd = [original, *cli, *report_timing]
+                    port = [exe, *cli]
+                    if args.cuda_engine:
+                        port += ["--cuda-engine", args.cuda_engine]
                     b_cmds = {
-                        sc: [exe, *cli, *report_timing, "--scope", sc, "--timing", timing]
+                        sc: [*port, *report_timing, "--scope", sc, "--timing", timing]
                         for sc in scopes
                     }
                     # A port baseline runs in each scope, right before the port in that scope.
@@ -594,8 +617,7 @@ def run_cuda(args: argparse.Namespace) -> int:
                     extra_cmds: dict = {}
                     if case.update and args.chain > 1 and "resident" in scopes:
                         extra_cmds[("chain", "resident")] = [
-                            exe,
-                            *cli,
+                            *port,
                             "--scope",
                             "resident",
                             "--chain",
@@ -618,9 +640,11 @@ def run_cuda(args: argparse.Namespace) -> int:
                                 _, out_x, _, _ = monitored(monitor, a_cmds[sc], env)
                                 if out_a != out_x:
                                     raise SystemExit(f"{case.rel} [A {sc}]: the histograms differ")
-                            _, out_b, _, _ = monitored(monitor, cmd, env)
+                            _, out_b, err_b, _ = monitored(monitor, cmd, env)
                             if out_a != out_b:
                                 raise SystemExit(f"{case.rel} [{sc}]: the histograms differ")
+                            if wrong := engine_problem(args.cuda_engine, case.update, err_b):
+                                raise SystemExit(f"{case.rel} [{sc}]: {wrong}")
                         if case.update and args.update_events != "none":
                             # dynG's CUDA-event time of the update, next to the host clock of
                             # both sides, for the regions under 10 ms ("short") or all.
@@ -628,8 +652,7 @@ def run_cuda(args: argparse.Namespace) -> int:
                             if args.update_events == "all" or first < SHORT_REGION_MS:
                                 for sc in scopes:
                                     extra_cmds[("events", sc)] = [
-                                        exe,
-                                        *cli,
+                                        *port,
                                         "--report-timing",
                                         "--scope",
                                         sc,
@@ -666,6 +689,8 @@ def run_cuda(args: argparse.Namespace) -> int:
                                 wall_b, out_b, err_b, win_b = monitored(monitor, cmd, env)
                                 if out_a != out_b:
                                     failures.append(f"{case.rel} [{sc}] round {r + 1}: differ")
+                                if wrong := engine_problem(args.cuda_engine, case.update, err_b):
+                                    failures.append(f"{case.rel} [{sc}] round {r + 1}: {wrong}")
                                 values_b, stages = parse_port(wall_b, err_b, timing)
                                 round_b[sc] = (values_b, stages, win_b)
                             round_x = {}
@@ -674,6 +699,10 @@ def run_cuda(args: argparse.Namespace) -> int:
                                 if out_a != out_x:
                                     failures.append(
                                         f"{case.rel} [{proc} {sc}] round {r + 1}: differ"
+                                    )
+                                if wrong := engine_problem(args.cuda_engine, case.update, err_x):
+                                    failures.append(
+                                        f"{case.rel} [{proc} {sc}] round {r + 1}: {wrong}"
                                     )
                                 values_x, stages_x = parse_port(wall_x, err_x, timing)
                                 if proc == "chain" and not parse_chain(values_x, err_x):
@@ -1247,6 +1276,7 @@ def write_json(args, results, build, ref, marker, regions, clocks=None) -> None:
                 "backend": "cuda (--backend cuda --cuda-device 0 on both; CUDA_VISIBLE_DEVICES "
                 f"= {args.gpu}, CUDA_MODULE_LOADING=EAGER)",
                 "scopes": args.scopes,
+                "cuda_engine": args.cuda_engine,
                 "gpu": args.gpu,
                 "clocks": clocks,
                 "lock": "perf.lock (exclusive)",
@@ -1338,6 +1368,12 @@ def main(argv: list[str] | None = None) -> int:
         default=4,
         help="--backend cuda: chained updates on the resident graph per update case (1: none)",
     )
+    r.add_argument(
+        "--cuda-engine",
+        choices=ENGINES,
+        help="--backend cuda: the port's engine of the update (its --cuda-engine; default: the "
+        "option is not given); side A never gets it",
+    )
     r.add_argument("--keep-contaminated", action="store_true")
     r.add_argument("--runs", type=int, default=11)
     r.add_argument("--threads", type=int, default=goldens.THREADS)
@@ -1394,6 +1430,16 @@ def main(argv: list[str] | None = None) -> int:
         )
     if any(sc not in SCOPES for sc in args.scopes.split(",") if sc):
         parser.error(f"--scopes: expected a list of {', '.join(SCOPES)}")
+    if args.cuda_engine and args.backend != "cuda":
+        parser.error("--cuda-engine needs --backend cuda")
+    if args.cuda_engine == "lean":
+        chosen = goldens.select(goldens.cuda_cases(), ",".join(args.cases))
+        long = [c.rel for c in chosen if c.k > goldens.LEAN_MAX_LENGTH]
+        if long:
+            parser.error(
+                f"--cuda-engine lean counts cycles of up to {goldens.LEAN_MAX_LENGTH} vertices; "
+                f"leave out with --cases: {', '.join(long)}"
+            )
     if args.runs < 5:
         parser.error("--runs must be >= 5 (PLAN Section 6.3 step 7)")
     if args.baseline_exe and args.baseline_label == "original":

@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """``cuda_engine="lean"`` in every algorithm that has the option (C++ ``dyng::engine::lean``).
 
-No algorithm has a lean engine (one that stores no derived rows) yet: the host backends ignore the
-name, and the cuda backend raises NotSupportedError from compute() and update() before anything
-changes. The command line takes the name from the options' types.
+The host backends ignore the name. On the cuda backend cycle_count has a lean engine (one that
+stores no derived rows), and every other algorithm raises NotSupportedError from compute() and
+update() before anything changes. The command line takes the name from the options' types.
 """
 
 from __future__ import annotations
@@ -31,6 +31,13 @@ ALGORITHMS: dict[str, ModuleType] = {
 }
 #: The algorithms without an OpenMP backend in 0.4.
 SEQUENTIAL_ONLY = ("label_propagation", "hyper_sssp")
+#: The algorithms that refuse the engine on the cuda backend.
+WITHOUT_LEAN = tuple(name for name in ALGORITHMS if name != "cycle_count")
+
+needs_cuda = pytest.mark.skipif(
+    not dyng.config()["backends"]["cuda"],
+    reason="needs a CUDA plugin module and a visible CUDA device",
+)
 
 
 def _small_graph(res: dyng.Resources) -> dyng.Graph:
@@ -161,11 +168,95 @@ def test_host_backends_ignore_lean(name: str, res: dyng.Resources) -> None:
 
 
 @pytest.mark.gpu
-@pytest.mark.skipif(
-    not dyng.config()["backends"]["cuda"],
-    reason="needs a CUDA plugin module and a visible CUDA device",
-)
-@pytest.mark.parametrize("name", ALGORITHMS)
+@needs_cuda
+def test_cuda_runs_the_lean_engine_of_cycle_count() -> None:
+    held: dict[str, list[Any]] = {}
+    for engine in ("fused", "lean"):
+        container = _small_graph(dyng.Resources.cuda(0))
+        result = dyng.cycle_count.compute(container, max_length=5, cuda_engine=engine)
+        assert result.options.cuda_engine == engine
+        first = _held("cycle_count", result)
+        stats = dyng.cycle_count.update(container, _small_batch(), result)
+        assert stats.engine_used == engine
+        held[engine] = [first, _held("cycle_count", result)]
+        assert first != held[engine][1]  # the batch changes the result
+    assert held["lean"] == held["fused"]
+
+
+@pytest.mark.gpu
+@needs_cuda
+@pytest.mark.parametrize("max_length", [2, 3, 4, 5])
+def test_cuda_lean_counts_equal_the_fused_ones_after_every_batch(max_length: int) -> None:
+    n, rng = 60, np.random.default_rng(max_length)
+    src, dst = rng.integers(0, n, (2, 400), dtype=np.int32)  # with self-loops and duplicates
+    held: dict[str, tuple[dyng.Graph, dyng.cycle_count.Result]] = {}
+    for engine in ("fused", "lean"):
+        g = dyng.Graph.from_edges(src, dst, num_vertices=n, resources=dyng.Resources.cuda(0))
+        held[engine] = (g, dyng.cycle_count.compute(g, max_length=max_length, cuda_engine=engine))
+    removed = added = 0
+    for step in range(5):
+        s, d = rng.integers(0, n, (2, 80), dtype=np.int32)
+        old_src, old_dst, _ = held["fused"][0].edges()
+        gone = rng.permutation(old_src.size)[:40]
+        # Deletions of edges that are there and of some that are not, insertions of both kinds
+        # too, and one insertion that brings a new vertex.
+        batch = dyng.EdgeBatch(
+            insert=(np.append(s[:60], n + step), np.append(d[:60], step)),
+            delete=(np.append(old_src[gone], s[60:]), np.append(old_dst[gone], d[60:])),
+        )
+        stats = {e: dyng.cycle_count.update(g, batch, result) for e, (g, result) in held.items()}
+        assert {e: s.engine_used for e, s in stats.items()} == {"fused": "fused", "lean": "lean"}
+        assert dataclasses.replace(stats["lean"], engine_used="fused") == stats["fused"], step
+        assert _held("cycle_count", held["lean"][1]) == _held("cycle_count", held["fused"][1]), step
+        removed += stats["lean"].cycles_removed
+        added += stats["lean"].cycles_added
+    assert removed > 0 and added > 0  # the batches reach the cycles
+    g, result = held["lean"]
+    fresh = dyng.cycle_count.compute(g, max_length=max_length)
+    assert _held("cycle_count", fresh) == _held("cycle_count", result)
+
+
+@pytest.mark.gpu
+@needs_cuda
+def test_cuda_lean_needs_a_bound_on_a_larger_graph() -> None:
+    # Without a bound the longest possible cycle has as many vertices as the graph.
+    assert dyng.cycle_count.Options().max_length == -1
+    container = _small_graph(dyng.Resources.cuda(0))
+    with pytest.raises(dyng.NotSupportedError, match="lean engine counts cycles of up to 5 "):
+        dyng.cycle_count.compute(container, cuda_engine="lean")
+    result = dyng.cycle_count.compute(container)
+    before = _held("cycle_count", result)
+    result.set_options(cuda_engine="lean")
+    with pytest.raises(dyng.NotSupportedError, match="cycle_count::update: .*use max_length <= 5"):
+        dyng.cycle_count.update(container, _small_batch(), result)
+    assert container.version == 0 and _held("cycle_count", result) == before
+    # A triangle has no longer cycle, so it needs no bound.
+    triangle = dyng.Graph.from_edges(
+        [0, 1, 2], [1, 2, 0], num_vertices=3, resources=dyng.Resources.cuda(0)
+    )
+    result = dyng.cycle_count.compute(triangle, cuda_engine="lean")
+    stats = dyng.cycle_count.update(triangle, dyng.EdgeBatch(insert=([1], [0])), result)
+    assert stats.engine_used == "lean"
+    assert (result.count(2), result.count(3), result.total) == (1, 1, 2)
+
+
+@pytest.mark.gpu
+@needs_cuda
+def test_cuda_names_the_longest_length_of_the_lean_engine() -> None:
+    container = _small_graph(dyng.Resources.cuda(0))
+    with pytest.raises(dyng.NotSupportedError, match="lean engine counts cycles of up to 5 "):
+        dyng.cycle_count.compute(container, max_length=6, cuda_engine="lean")
+    result = dyng.cycle_count.compute(container, max_length=6, cuda_engine="automatic")
+    before = _held("cycle_count", result)
+    result.set_options(cuda_engine="lean")  # refused by the next update, not here
+    with pytest.raises(dyng.NotSupportedError, match="cycle_count::update: .*engine::fused"):
+        dyng.cycle_count.update(container, _small_batch(), result)
+    assert container.version == 0 and _held("cycle_count", result) == before
+
+
+@pytest.mark.gpu
+@needs_cuda
+@pytest.mark.parametrize("name", WITHOUT_LEAN)
 def test_cuda_refuses_lean_before_anything_changes(name: str) -> None:
     make, batch, *_ = CASES[name]
     container = make(dyng.Resources.cuda(0))
