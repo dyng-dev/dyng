@@ -18,7 +18,9 @@
  * of a stable workload, leasing it allocates nothing.
  *
  * A lease that ends while an exception propagates discards its workspace (a failed run may leave
- * flags set that the next run relies on being clear); the next lease creates a fresh one.
+ * flags set that the next run relies on being clear); the next lease creates a fresh one. A CUDA
+ * lease makes its device current for that: page-locked memory waits for its stream before it is
+ * freed, and the per-thread default stream is a different one on every device.
  *
  * Device workspaces (CUDA backend; their arrays are detail::scratch_buffer, see
  * framework/scratch_buffer.hpp) follow the same pattern: they allocate from the handle's memory
@@ -140,7 +142,7 @@ class workspace_pool {
             discard = true;
           }
         }
-        pool_->give_back(key(), std::move(workspace_), discard);
+        pool_->give_back(key(), std::move(workspace_), discard, device_);
       }
     }
 
@@ -230,7 +232,8 @@ class workspace_pool {
     try {
       taken->fence().wait(res.device(), res.stream());
     } catch (...) {
-      give_back(lease<workspace_t>::key(), std::move(taken), false);  // unused: keep it
+      // Unused: keep it.
+      give_back(lease<workspace_t>::key(), std::move(taken), false, res.device());
       throw;
     }
     return lease<workspace_t>(this, std::move(taken), res.device(), res.stream());
@@ -263,7 +266,7 @@ class workspace_pool {
       try {
         taken = std::make_unique<workspace_t>();
       } catch (...) {
-        give_back(lease<workspace_t>::key(), nullptr, true);  // ends the counted lease
+        give_back(lease<workspace_t>::key(), nullptr, true, -1);  // ends the counted lease
         throw;
       }
       note_created();
@@ -274,8 +277,10 @@ class workspace_pool {
   /// An idle workspace of this type (the most recently returned), or nullptr; counts a lease.
   std::unique_ptr<pooled_workspace> take(std::type_index key);
   /// Return a leased workspace; `discard` drops it instead (nullptr: a lease that never got one).
-  void give_back(std::type_index key, std::unique_ptr<pooled_workspace> workspace,
-                 bool discard) noexcept;
+  /// A workspace that is dropped is destroyed with `device`, that of a CUDA lease, current (-1: a
+  /// lease of host work).
+  void give_back(std::type_index key, std::unique_ptr<pooled_workspace> workspace, bool discard,
+                 int device) noexcept;
   void note_created() noexcept;
 
   mutable std::mutex mutex_;

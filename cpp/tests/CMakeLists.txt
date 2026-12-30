@@ -2138,8 +2138,9 @@ if(DYNG_ENABLE_CUDA)
   target_include_directories(dyng_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_cuda_tests)
 
-  # The end of a thread that used two devices (ADR 0133). The label `parts` is that of the tests which
-  # are run where two cards are visible; the others see one.
+  # The end of a thread that used two devices, and an exception with work under way on the one that is
+  # not current (ADR 0133). The label `parts` is that of the tests which are run where two cards are
+  # visible; the others see one.
   dyng_add_test(
     NAME dyng_thread_end_devices_tests
     SOURCES cuda/thread_end_devices_test.cpp hypergraph/stream_probe_kernels.cu

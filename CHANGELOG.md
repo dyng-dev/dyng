@@ -99,7 +99,10 @@ Before 0.1.0 anything may change.
     `hypergraph::apply()` on `escher`, `from_hyperedges()` and `clone()` with a line graph on
     `slack_csr`, `graph::with_capacity()`, and `sssp::result::clone()`. The results never changed;
     only the promise that the work is done was broken.
-  - A call that throws waits for its work on the device before the exception leaves it.
+  - A call that throws waits for its work on the device before the exception leaves it. Where the
+    device of the handle was not the current one, such a call could also free page-locked memory
+    without waiting for the copies that read it. Nothing was seen to go wrong, because the driver
+    waits there as well.
   - A thread that used a device through dynG waits for its per-thread default stream when it ends,
     whatever is under way there. The first thread of the process does not. Threads that a static
     object joins after `main()` has returned are not helped if the object is older than the first

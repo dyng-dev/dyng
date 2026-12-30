@@ -2,7 +2,7 @@
 
 - **Status:** Proposed (M1b); accepted with the 0.1 API freeze (M3). Amended by the M1b review
   (items 10 and 11; 2026-09-28). ADR 0133 (2026-12-27) adds what happens when a thread ends
-  (item 10).
+  (item 10), and which device is current when a workspace is freed (item 3).
 - **Date:** 2026-09-27
 - **Deciders:** S M Shovan (lead maintainer)
 
@@ -37,7 +37,9 @@ not fixed by the plan; this ADR fixes them.
    gate and the I9 tests).
 3. **Pinned staging:** `pinned_host_memory_resource` (portable `cudaHostAlloc`); `deallocate`
    waits for the stream first (`cudaFreeHost` does not wait for pending copies). Engines keep
-   staging buffers in their workspaces, never allocating them per call.
+   staging buffers in their workspaces, never allocating them per call. The resource does not know
+   the device, so for the per-thread default stream it waits for that of the current device; the
+   workspace pool makes the device of a lease current before it frees the workspace (ADR 0133).
 4. **The CUDA backend accepts device and managed memory resources only**
    (`set_memory_resource()`); host backends accept host-accessible ones, as before.
 5. **Errors.** `DYNG_CUDA_TRY(call)` throws `cuda_error` (`out_of_memory_error` for
