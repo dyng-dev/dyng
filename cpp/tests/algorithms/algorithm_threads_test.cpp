@@ -7,10 +7,10 @@
  *
  * compute(), update() and the members of the results, among them the calls that stop early: a
  * compute() of label_propagation that ends after one iteration, an update() beyond its iteration
- * limit or its work budget. The lean engine of cycle_count (ADR 0122) runs on each of its ways, for
- * a batch that is merged on the device and for one that is not. Every call runs behind a kernel
- * that spins (support/thread_end.hpp); each algorithm's part is compiled when the algorithm is
- * built (DYNG_ALGORITHM_<NAME>).
+ * limit or its work budget. The lean engine of cycle_count (ADR 0122) runs on the ways that
+ * lean_ways() lists, for a batch that is merged on the device and for one that is not. Every call
+ * runs behind a kernel that spins (support/thread_end.hpp); each algorithm's part is compiled when
+ * the algorithm is built (DYNG_ALGORITHM_<NAME>).
  */
 #include "hypergraph/hypergraph_support.hpp"
 #include "support/gtest_helpers.hpp"
@@ -382,12 +382,14 @@ plain_graph make_plain_graph(const resources& res) {
   return plain_graph::from_edges(res, list.view(), dyng::graph_properties::cycle_enum_compatible());
 }
 
-/// The changes of graph_batch() for either graph, or (`back`) those that undo them.
+/// The changes of graph_batch() for either graph, with an edge that closes a cycle of two vertices,
+/// so that the counts change at every bound; or (`back`) those that undo them.
 template <typename graph_t>
 auto lean_batch(bool back) {
   using weight_t = typename graph_t::weight_type;
   const std::vector<std::pair<std::int32_t, std::int32_t>> old_edges = {{1, 2}, {9, 20}};
-  const std::vector<std::pair<std::int32_t, std::int32_t>> new_edges = {{0, 5}, {5, 2}, {40, 3}};
+  const std::vector<std::pair<std::int32_t, std::int32_t>> new_edges = {
+      {0, 5}, {1, 0}, {5, 2}, {40, 3}};
   constexpr bool weighted = !dyng::is_unweighted_v<weight_t>;
   dyng::edge_batch<std::int32_t, weight_t> b(weighted ? 2 : 0);
   for (const auto& [u, v] : back ? new_edges : old_edges) b.delete_edge(u, v);
@@ -442,6 +444,21 @@ std::vector<lean_way> lean_ways() {
   parts.table_slots = 3;
   parts.hub_entries = 1;
   return {
+      // No last edge to find: the engine plans nothing and waits at its end only.
+      {"bound_2",
+       2,
+       {},
+       [](const counters& a, const counters& b) {
+         return a.path == path::walk && b.path == path::walk &&
+                a.planned_walks + b.planned_walks == 0 && a.walk_chunks + b.walk_chunks == 0;
+       }},
+      {"bound_3",
+       3,
+       {},
+       [](const counters& a, const counters& b) {
+         return a.path == path::walk && b.path == path::walk && a.walk_chunks > 0 &&
+                b.walk_chunks > 0 && a.pair_chunks + b.pair_chunks == 0;
+       }},
       {"walks",
        4,
        {},
@@ -475,6 +492,12 @@ std::vector<lean_way> lean_ways() {
 
 /// Two updates in a row: the second one finds the arrays that the first one has returned to the
 /// pool. Each must have finished its work, and both must have gone the way.
+///
+/// The look at the stream finds a missing wait at the end of the engine by chance only. A kernel that
+/// spins can stand in front of an allocation, and at a bound of 3 or more the engine waits once more
+/// after its last one, so that only some microseconds of work are left, which is_finished() forgives.
+/// What finds it is the count: the second update reads the totals before their copy has arrived, and
+/// those of the first one are still there (AThreadEndsAfterItsCall).
 template <typename graph_t, typename make_t>
 void add_lean_updates(std::vector<scenario>& out, const std::string& kind, make_t make) {
   for (const lean_way& way : lean_ways()) {

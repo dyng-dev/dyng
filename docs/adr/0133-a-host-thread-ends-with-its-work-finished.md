@@ -198,7 +198,8 @@ never will: the program then stops with a failure instead of blocking the suite.
 - `CudaThreadEndContext`: a context of the program, and a device that was reset.
 - `CudaThreadEndDlopen`: dynG in a library that is closed before or after the end of the thread.
 - `GraphThreads`, `HypergraphThreads` and `AlgorithmThreads`: every call of the containers and of
-  all algorithms, with their early ends and the ways through the lean engine of `cycle_count`.
+  all algorithms, with their early ends. The lean engine of `cycle_count` runs at each of its bounds,
+  2 to 5, and on five ways at the last two of them; `lean_ways()` in the test lists them.
 - `PartsOnCards`, `PartsOnTwoCards` and `SplitBfsCasesOnOneCard`: an exception waits for the streams
   of all parts, and a host thread ends while its parts still work.
 - `PartsThatFailOnCards` and `PartsThatFailOnTwoCards`: the constructor of a group of parts,
@@ -228,6 +229,13 @@ We looked for the reason in the first of them only. `label_propagation::compute(
 one iteration leaves a copy which comes after its last allocation and its last wait, where the tests
 cannot put a kernel in front. Whether the copy is still under way when the call returns depends on
 the device: in a debug build that ran alone, this case passed in 3 of 12 runs.
+
+The updates of the lean engine of `cycle_count` have the same blind spot: from a bound of 3 on, the
+engine waits once more after its last allocation. Without the wait at its end only some microseconds
+of work are left, which the look at the stream allows for, so it fails now and then only. There the
+count shows the missing wait: each case of `lean_ways()` makes two updates, and the second one reads
+the totals before their copy has arrived and finds those of the first. `cycle_count_lean_update`
+makes one update and can pass without the wait.
 
 Of the six cases of the Python test five always fail before the change, because the process does not
 end within its time limit. The sixth, a pool on `escher` storage that the interpreter ends, failed in
