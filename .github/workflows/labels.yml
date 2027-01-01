@@ -38,7 +38,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Show the label changes (dry run)
-        uses: crazy-max/ghaction-github-labeler@548a7c3603594ec17c819e1239f281a3b801ab4d  # v6.0.0
+        uses: crazy-max/ghaction-github-labeler@092cfbf23c7572d3b5d55be3d667ede3df412e52  # v7.0.0
         with:
           yaml-file: .github/labels.yml
           skip-delete: true
@@ -56,7 +56,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Apply the labels
-        uses: crazy-max/ghaction-github-labeler@548a7c3603594ec17c819e1239f281a3b801ab4d  # v6.0.0
+        uses: crazy-max/ghaction-github-labeler@092cfbf23c7572d3b5d55be3d667ede3df412e52  # v7.0.0
         with:
           yaml-file: .github/labels.yml
           skip-delete: true
