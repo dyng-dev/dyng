@@ -17,14 +17,17 @@
 #include "parity/escher/cbst_compare.hpp"
 
 #include <dyng/core/copy.hpp>
+#include <dyng/core/error.hpp>
 #include <dyng/core/memory.hpp>
 #include <dyng/core/resources.hpp>
+#include <dyng/core/stream.hpp>
 #include <dyng/hypergraph/hypergraph.hpp>
 #include <dyng/testing/cbst_host_model.hpp>
 #include <dyng/testing/line_graph_oracle.hpp>
 
 #include <algorithm>
 #include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <map>
@@ -60,6 +63,58 @@ inline resources resources_of(backend b, int threads = 8) {
   }
   return resources::sequential();
 }
+
+/// A device memory resource that counts its allocations and fails some of them: every one after the
+/// next n (fail_after), or only the one after the next n (fail_once_after).
+class failing_resource {
+ public:
+  explicit failing_resource(int device) : upstream_(dyng::default_device_memory_resource(device)) {}
+  void* allocate(dyng::stream_ref s, std::size_t bytes, std::size_t alignment) {
+    if (left_ == 0) {
+      ++failures_;
+      if (once_) left_ = -1;
+      throw dyng::out_of_memory_error("failing_resource: injected failure");
+    }
+    if (left_ > 0) --left_;
+    ++allocations_;
+    return upstream_.allocate(s, bytes, alignment);
+  }
+  void deallocate(dyng::stream_ref s, void* p, std::size_t bytes, std::size_t alignment) noexcept {
+    upstream_.deallocate(s, p, bytes, alignment);
+  }
+  void* allocate_sync(std::size_t bytes, std::size_t alignment) {
+    return allocate(dyng::stream_ref(), bytes, alignment);
+  }
+  void deallocate_sync(void* p, std::size_t bytes, std::size_t alignment) noexcept {
+    deallocate(dyng::stream_ref(), p, bytes, alignment);
+  }
+  [[nodiscard]] dyng::memory_space space() const noexcept {
+    return dyng::memory_space::device;
+  }
+  /// Fail every allocation after the next n (n < 0: none).
+  void fail_after(long long n) {
+    left_ = n;
+    once_ = false;
+  }
+  /// Fail one allocation, the one after the next n, and none after it.
+  void fail_once_after(long long n) {
+    left_ = n;
+    once_ = true;
+  }
+  /// The allocations that succeeded.
+  [[nodiscard]] long long allocations() const {
+    return allocations_;
+  }
+  /// The allocations that failed.
+  [[nodiscard]] long long failures() const {
+    return failures_;
+  }
+
+ private:
+  dyng::memory_resource_ref upstream_;
+  long long left_ = -1, allocations_ = 0, failures_ = 0;
+  bool once_ = false;
+};
 
 /// A host copy of an array in any memory space (device arrays through the stream of their device).
 template <typename value_t>

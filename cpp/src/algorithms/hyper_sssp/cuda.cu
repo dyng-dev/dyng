@@ -150,6 +150,10 @@ void hyper_sssp_cuda_reserve(const resources& res, hyper_sssp_state& st, std::in
     DYNG_CUDA_TRY(cudaStreamSynchronize(stream));
     note_host_sync();  // a growth's copy (the budget allows it)
     bigger->epoch = st.dev->epoch;
+  } else {
+    // A new result (compute(), clone()): nothing else waits for these fills if there is no node.
+    DYNG_CUDA_TRY(cudaStreamSynchronize(bigger->stream));
+    note_host_sync();
   }
   st.dev = std::move(bigger);
 }

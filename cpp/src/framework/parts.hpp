@@ -47,12 +47,17 @@
  * `own` arrays wait for nothing, and neither do buffers of `res(part)`, which are the place for
  * scratch.
  *
+ * **Exceptions.** A call of this file that is `@sync` has waited for the parts also when it throws, and
+ * so has a call of an engine that starts with drain_parts_on_exception: the counterpart of
+ * core/drain_on_exception.hpp, which knows the one stream of a handle (ADR 0133).
+ *
  * **Host backends.** The device of every part is 0, there are no streams and the pools are host
  * memory, so the logic runs without a GPU.
  *
  * **Threads and lifetime.** One group is used by one host thread at a time. Arrays, buffers and
  * copies of `res(part)` must end before their group. The streams belong to the group: this is the
- * one place where dynG creates streams.
+ * one place where dynG creates streams. A host thread that ends does not wait for them, and need not:
+ * the end of the group does.
  */
 #pragma once
 
@@ -68,6 +73,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <string>
@@ -186,7 +192,7 @@ class part_group {
    * @throws invalid_argument_error if there is not one size per part.
    * @throws out_of_memory_error, cuda_error if the allocation fails.
    * @sync If other parts may use the array: waits for the stream of every part whose piece is not
-   *       empty. An `own` array waits for nothing.
+   *       empty, also before it throws. An `own` array waits for nothing.
    */
   template <typename value_t>
   [[nodiscard]] part_array<value_t> make_array(std::string name, part_access access,
@@ -266,14 +272,46 @@ class part_group {
   [[nodiscard]] memory_resource_ref memory(int part, part_access access) const;
   /// The number of a new array; its name outlives it.
   [[nodiscard]] std::int32_t add_array(std::string name);
-  /// Waits for the streams of the parts whose piece of a new array is not empty.
-  void wait_for_pieces(const std::vector<std::size_t>& size_per_part) const;
+  /// Waits for the parts that `wanted` names, all of them, and returns the first error.
+  [[nodiscard]] std::exception_ptr wait_for(const std::function<bool(std::size_t)>& wanted) const;
+  /// The same for the parts whose piece of a new array is not empty.
+  [[nodiscard]] std::exception_ptr wait_for_pieces(
+      const std::vector<std::size_t>& size_per_part) const;
   /// synchronize() for destructors: errors are logged.
   void wait_noexcept() const noexcept;
   /// The reports of all parts, read back.
   [[nodiscard]] std::vector<part_report> read_reports() const;
 
   std::unique_ptr<group_state> state_;
+};
+
+/**
+ * @brief Waits for all parts if an exception leaves the scope, and does nothing otherwise: the first
+ *        line of every call of an engine that puts work on the parts (ADR 0133).
+ *
+ * If a kernel already waits for a part that was not started, the wait lasts until the time limit of
+ * that kernel. So does the end of every array that other parts may use.
+ */
+class drain_parts_on_exception {
+ public:
+  /// @brief Guard a scope. @param[in] group The parts; must outlive the guard.
+  explicit drain_parts_on_exception(const part_group& group) noexcept
+      : group_(group), exceptions_(std::uncaught_exceptions()) {}
+  drain_parts_on_exception(const drain_parts_on_exception&) = delete;             ///< not copyable
+  drain_parts_on_exception& operator=(const drain_parts_on_exception&) = delete;  ///< not copyable
+  ~drain_parts_on_exception() {
+    if (std::uncaught_exceptions() <= exceptions_) {
+      return;
+    }
+    try {
+      group_.synchronize();
+    } catch (...) {  // NOLINT(bugprone-empty-catch): the exception that is on its way counts
+    }
+  }
+
+ private:
+  const part_group& group_;
+  int exceptions_;
 };
 
 /**
@@ -412,14 +450,24 @@ part_array<value_t> part_group::make_array(std::string name, part_access access,
                " has ", size_per_part.size(), " sizes for ", num_parts(), " parts");
   std::vector<buffer<value_t>> pieces;
   pieces.reserve(size_per_part.size());
-  for (int part = 0; part < num_parts(); ++part) {
-    pieces.emplace_back(size_per_part[static_cast<std::size_t>(part)], res(part).stream(),
-                        memory(part, access), res(part).device());
+  try {
+    for (int part = 0; part < num_parts(); ++part) {
+      pieces.emplace_back(size_per_part[static_cast<std::size_t>(part)], res(part).stream(),
+                          memory(part, access), res(part).device());
+    }
+  } catch (...) {
+    pieces.clear();  // released behind the fills, which may still run
+    if (access != part_access::own) {
+      (void)wait_for_pieces(size_per_part);
+    }
+    throw;
   }
   // The allocation and its fill are ordered on the owner's stream only. Without the wait the fill
   // could run after another part wrote into the array.
   if (access != part_access::own) {
-    wait_for_pieces(size_per_part);
+    if (const std::exception_ptr error = wait_for_pieces(size_per_part)) {
+      std::rethrow_exception(error);
+    }
   }
   return part_array<value_t>(*this, add_array(std::move(name)), access, std::move(pieces));
 }

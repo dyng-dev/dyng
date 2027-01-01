@@ -761,6 +761,7 @@ split_bfs_engine::split_bfs_engine(framework::part_group& group, split_bfs_optio
 #endif
   DYNG_EXPECTS(options_.inbox_capacity > 0 && options_.inbox_capacity <= header_count,
                "split BFS: an inbox of ", options_.inbox_capacity, " entries");
+  const framework::drain_parts_on_exception drain(group);
   const auto parts = static_cast<std::size_t>(group.num_parts());
   if (!options_.owner) {
     options_.owner = owner_by_hash(group.num_parts());
@@ -784,6 +785,7 @@ split_bfs_engine::split_bfs_engine(framework::part_group& group, split_bfs_optio
 }
 
 void split_bfs_engine::update(std::uint32_t num_vertices, std::vector<std::uint64_t> arcs) {
+  const framework::drain_parts_on_exception drain(*group_);  // uploads and kernels of other parts
   if (failed_) {
     throw internal_error("split BFS: an earlier update failed");
   }

@@ -80,6 +80,44 @@ Before 0.1.0 anything may change.
   GPUs of one machine. Distributed memory across nodes and HIP or
   SYCL backends stay not planned; "Open to contributors" now names all three.
 
+### Fixed
+
+- **A host thread that used the cuda backend ends, also with work under way.** With NVIDIA driver
+  590 (590.48.01, the only one we could test) a thread that had taken memory from a CUDA memory pool
+  on its per-thread default stream never ended if work was under way on that stream: `join()` waited
+  for ever, and so did Python at the end of a thread, of a `ThreadPoolExecutor` or of the
+  interpreter. dynG's defaults are this case. Seen on a busy device with 0.4.0:
+  `hypergraph::apply()` on `slack_csr` storage without a line graph, `label_propagation::compute()`
+  that stops or throws after one iteration, and `hyper_sssp::update()` with the operators engine
+  that throws at its work budget, each as the last call of a thread. Earlier releases were not
+  measured; by their source a thread that ends behind an asynchronous `copy()` can hang with them,
+  too. Now (ADR 0133):
+  - The synchronous calls that returned with uploads or fills under way wait for them:
+    `hypergraph::apply()` on `slack_csr`, `graph::reserve()` with slotted or slack rows,
+    `label_propagation::compute()` after an odd number of iterations and `result::reserve()`. So do
+    the calls that were finished only because they free page-locked memory on their way:
+    `hypergraph::apply()` on `escher`, `from_hyperedges()` and `clone()` with a line graph on
+    `slack_csr`, `graph::with_capacity()`, and `sssp::result::clone()`. The results never changed;
+    only the promise that the work is done was broken.
+  - A call that throws waits for its work on the device before the exception leaves it. Where the
+    device of the handle was not the current one, such a call could also free page-locked memory
+    without waiting for the copies that read it. Nothing was seen to go wrong, because the driver
+    waits there as well.
+  - A thread that used a device through dynG waits for its per-thread default stream when it ends,
+    whatever is under way there. The first thread of the process does not. Threads that a static
+    object joins after `main()` has returned are not helped if the object is older than the first
+    use of CUDA.
+
+  Two kinds of programs behave differently now, and have to change: a thread never ends if work on
+  its default stream waits for something that happens only after the thread has ended (a host
+  function that waits for a flag set after `join()`), also if the thread used dynG only on another
+  stream; and `dlopen()` never returns if the static initialization of the library joins a thread
+  that uses dynG. A thread that used dynG only on streams of the program takes about 30 microseconds
+  longer to end.
+
+  On 0.4.0 the cure is `resources::synchronize()` (Python: `Resources.synchronize()`) as the last
+  thing in every thread, or task of a pool, that used the device.
+
 ### Fixed (tests only)
 
 - `parity/tests/test_release_cert.py`: the test of `label_propagation`'s release-only gate passed

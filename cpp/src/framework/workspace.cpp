@@ -7,8 +7,10 @@
 #include "framework/workspace.hpp"
 
 #include "core/budget_counters.hpp"
+#include "core/cuda_runtime.hpp"
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace dyng::detail {
@@ -29,7 +31,7 @@ std::unique_ptr<pooled_workspace> workspace_pool::take(std::type_index key) {
 }
 
 void workspace_pool::give_back(std::type_index key, std::unique_ptr<pooled_workspace> workspace,
-                               bool discard) noexcept {
+                               bool discard, int device) noexcept {
   std::unique_ptr<pooled_workspace> dropped;  // destroyed after the lock is released
   {
     const std::lock_guard<std::mutex> lock(mutex_);
@@ -42,7 +44,8 @@ void workspace_pool::give_back(std::type_index key, std::unique_ptr<pooled_works
       dropped = std::move(workspace);
     } else {
       try {
-        idle_.push_back(entry{key, std::move(workspace)});
+        idle_.push_back(entry{key, nullptr});  // may throw; `workspace` is still here then
+        idle_.back().workspace = std::move(workspace);
       } catch (...) {
         // Out of memory for the list entry: drop the workspace instead of leaking it; the next
         // lease creates a new one.
@@ -50,6 +53,17 @@ void workspace_pool::give_back(std::type_index key, std::unique_ptr<pooled_works
         dropped = std::move(workspace);
       }
     }
+  }
+  if (dropped != nullptr && device >= 0) {
+    // Work of the lease may still use the memory, and another device may be current here. Page-locked
+    // memory waits for its stream before it is freed (pinned_host_memory_resource::deallocate()),
+    // and the per-thread default stream means the one of the current device.
+    std::optional<scoped_device> current;
+    try {
+      current.emplace(device);
+    } catch (...) {  // NOLINT(bugprone-empty-catch): the memory is freed all the same
+    }
+    dropped.reset();
   }
 }
 

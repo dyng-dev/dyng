@@ -14,6 +14,7 @@
  */
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/resources_access.hpp"
 #include "hypergraph/capacity.hpp"
 #include "hypergraph/escher/cbst_store.hpp"
@@ -577,6 +578,7 @@ class escher_device_store final : public incidence_store {
     const std::lock_guard<std::mutex> lock(view_mutex_);
     if (line_graph_.load(std::memory_order_relaxed)) return;
     const scoped_device guard(res_.device());
+    const drain_on_exception drain(res_);  // an upload may be under way
     const container_scope container;
     std::vector<std::int64_t> ptr(row_ptr.size());
     std::vector<std::int32_t> cols(col_ind.size());
@@ -634,6 +636,7 @@ class escher_device_store final : public incidence_store {
       const std::lock_guard<std::mutex> lock(view_mutex_);
       if (!h2h_built_.load(std::memory_order_relaxed)) {
         const scoped_device guard(res_.device());
+        const drain_on_exception drain(res_);  // the first upload may be under way
         const container_scope container;
         const escher::row_view& rv = h2h_rows_.view();
         buffer<std::int64_t> ptr(res_, static_cast<std::size_t>(bound_) + 1);
@@ -889,6 +892,7 @@ class escher_device_store final : public incidence_store {
       const std::lock_guard<std::mutex> lock(view_mutex_);
       if (!h2v_built_.load(std::memory_order_relaxed)) {
         const scoped_device guard(res_.device());
+        const drain_on_exception drain(res_);  // the first kernels may be under way
         const container_scope container;
         const escher::row_view& rv = h2v_rows_.view();
         buffer<std::int64_t> ptr(res_, static_cast<std::size_t>(bound_) + 1);
@@ -933,6 +937,7 @@ class escher_device_store final : public incidence_store {
       const std::lock_guard<std::mutex> lock(view_mutex_);
       if (!v2h_built_.load(std::memory_order_relaxed)) {
         const scoped_device guard(res_.device());
+        const drain_on_exception drain(res_);  // the first upload may be under way
         const container_scope container;
         // ESCHER-GPU's buildSortedCopy: the chained, unsorted V2H rows sorted into a copy.
         escher::row_locator sorted;

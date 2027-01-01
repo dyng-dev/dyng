@@ -76,7 +76,7 @@ if(DYNG_ENABLE_CUDA)
   dyng_add_test(
     NAME dyng_graph_cuda_tests
     SOURCES graph/slotted_cuda_test.cpp graph/slack_cuda_test.cpp graph/stream_order_cuda_test.cpp
-            hypergraph/stream_probe_kernels.cu
+            graph/graph_threads_test.cpp hypergraph/stream_probe_kernels.cu
     LABELS gpu graph
     TEST_PREFIX cuda.
   )
@@ -536,6 +536,7 @@ if(DYNG_ENABLE_CUDA)
             hypergraph/hypergraph_update_test.cpp hypergraph/hypergraph_slack_test.cpp
             hypergraph/hypergraph_slack_overflow_test.cpp
             hypergraph/hypergraph_fixed_point_test.cpp
+            hypergraph/hypergraph_threads_test.cpp
             framework/fake_hyper_kernels.cu
             hypergraph/stream_probe_kernels.cu
     LABELS gpu hypergraph
@@ -2036,17 +2037,28 @@ if(DYNG_ENABLE_CUDA)
   dyng_add_test(
     NAME dyng_parts_cuda_tests
     SOURCES framework/parts_cuda_test.cu framework/part_access_probe.cu
+            hypergraph/stream_probe_kernels.cu
     LABELS gpu parts
     TEST_PREFIX cuda.
   )
   target_include_directories(dyng_parts_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_parts_cuda_tests)
+  # What a group waits for when one of its own steps fails (ADR 0133). This program compiles
+  # framework/parts.cpp itself, with calls that a test can let fail.
+  dyng_add_test(
+    NAME dyng_parts_failures_tests
+    SOURCES framework/parts_failures_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu parts
+    TEST_PREFIX cuda.
+  )
+  target_include_directories(dyng_parts_failures_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_parts_failures_tests)
   # A small algorithm on parts, a BFS over a split graph that exists only here, against dynamic_bfs
   # on one device and a BFS of the test. The conformance kit runs it too, further below.
   if(TARGET dyng_dynamic_bfs)
     dyng_add_test(
       NAME dyng_split_bfs_cuda_tests
-      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu
+      SOURCES framework/split_bfs_test.cpp framework/split_bfs.cu hypergraph/stream_probe_kernels.cu
       LABELS gpu parts
       TEST_PREFIX cuda.
     )
@@ -2119,11 +2131,63 @@ if(DYNG_ENABLE_CUDA)
       cuda/cuda_resources_test.cpp
       cuda/cuda_test_kernels.cu
       cuda/cuda_workspace_test.cpp
+      cuda/thread_end_test.cpp
+      hypergraph/stream_probe_kernels.cu
     LABELS gpu core
   )
   target_include_directories(dyng_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
   dyng_set_cuda_options(dyng_cuda_tests)
 
+  # The end of a thread that used two devices, and an exception with work under way on the one that is
+  # not current (ADR 0133). The label `parts` is that of the tests which are run where two cards are
+  # visible; the others see one.
+  dyng_add_test(
+    NAME dyng_thread_end_devices_tests
+    SOURCES cuda/thread_end_devices_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu parts
+  )
+  target_include_directories(dyng_thread_end_devices_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_thread_end_devices_tests)
+  # And the context of the device at the end of a thread. The tests reset the device, so they are a
+  # program of their own.
+  dyng_add_test(
+    NAME dyng_thread_end_context_tests
+    SOURCES cuda/thread_end_context_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu core
+    LIBRARIES ${CMAKE_DL_LIBS}
+  )
+  target_include_directories(dyng_thread_end_context_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  dyng_set_cuda_options(dyng_thread_end_context_tests)
+
+  # The end of a thread that used dynG from a library loaded with dlopen() (ADR 0133): the program links
+  # GoogleTest only, and the module brings dynG.
+  add_library(
+    dyng_thread_end_plugin MODULE cuda/thread_end_plugin.cpp hypergraph/stream_probe_kernels.cu
+  )
+  target_link_libraries(
+    dyng_thread_end_plugin PRIVATE dyng::dyng dyng_test_support ${DYNG_CUDART_TARGET}
+  )
+  target_include_directories(dyng_thread_end_plugin PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  target_compile_features(dyng_thread_end_plugin PRIVATE cxx_std_17)
+  dyng_set_warnings(dyng_thread_end_plugin)
+  dyng_set_cuda_options(dyng_thread_end_plugin)
+  add_executable(dyng_thread_end_dlopen_tests cuda/thread_end_dlopen_test.cpp)
+  add_dependencies(dyng_thread_end_dlopen_tests dyng_thread_end_plugin)
+  target_link_libraries(
+    dyng_thread_end_dlopen_tests PRIVATE dyng_test_support GTest::gtest GTest::gtest_main Threads::Threads
+                                         ${CMAKE_DL_LIBS}
+  )
+  target_compile_features(dyng_thread_end_dlopen_tests PRIVATE cxx_std_17)
+  target_compile_definitions(
+    dyng_thread_end_dlopen_tests PRIVATE DYNG_TEST_PLUGIN="$<TARGET_FILE:dyng_thread_end_plugin>"
+  )
+  dyng_set_warnings(dyng_thread_end_dlopen_tests)
+  set_property(GLOBAL APPEND PROPERTY DYNG_GPU_TEST_TARGETS dyng_thread_end_dlopen_tests)
+  gtest_discover_tests(
+    dyng_thread_end_dlopen_tests
+    DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS "gpu;core" ENVIRONMENT "${DYNG_TEST_ENVIRONMENT}"
+  )
   # Kernel groups (ADR 0109 part B): an executable of its own, so that CTest's process per test
   # starts with no group loaded.
   dyng_add_test(NAME dyng_kernel_groups_tests SOURCES cuda/kernel_groups_test.cpp LABELS gpu core)
@@ -2241,6 +2305,20 @@ if(_dyng_any_engine_option)
     target_compile_definitions(dyng_lean_engine_cuda_tests PRIVATE ${_dyng_algorithm_defines}
                                                                    DYNG_TEST_CUDA=1)
   endif()
+endif()
+# The calls of every algorithm built here are finished when they return or throw, and a host thread
+# that made one of them ends (ADR 0133).
+if(DYNG_ENABLE_CUDA AND _dyng_algorithms)
+  dyng_add_test(
+    NAME dyng_algorithm_threads_cuda_tests
+    SOURCES algorithms/algorithm_threads_test.cpp hypergraph/stream_probe_kernels.cu
+    LABELS gpu
+    TEST_PREFIX "cuda."
+  )
+  target_include_directories(dyng_algorithm_threads_cuda_tests PRIVATE "${PROJECT_SOURCE_DIR}/cpp/src")
+  target_compile_definitions(dyng_algorithm_threads_cuda_tests PRIVATE ${_dyng_algorithm_defines}
+                                                                        DYNG_TEST_CUDA=1)
+  dyng_set_cuda_options(dyng_algorithm_threads_cuda_tests)  # the kernel in front of the calls
 endif()
 foreach(_dyng_algorithm IN LISTS _dyng_algorithms)
   set(_suite "algorithms/${_dyng_algorithm}/${_dyng_algorithm}_conformance_test.cpp")

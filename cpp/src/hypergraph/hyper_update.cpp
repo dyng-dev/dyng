@@ -7,6 +7,7 @@
  *        (transaction.hpp): begin (Step 0 once), every before_apply() on G_t, one commit, every
  *        after_apply() on G_{t+1}.
  */
+#include "core/drain_on_exception.hpp"
 #include "framework/budgets.hpp"
 #include "hypergraph/hypergraph_impl.hpp"
 #include "hypergraph/instantiate.hpp"
@@ -51,6 +52,7 @@ hyper_apply_summary run_update(const resources& res, hypergraph<vertex_t, weight
                                const hyperedge_batch_view<vertex_t, weight_t>& batch,
                                hyper_update_participant<vertex_t, weight_t>* const* participants,
                                std::size_t count, std::string_view commit_stage) try {
+  const drain_on_exception drain(res);  // an upload may be under way
   DYNG_EXPECTS(count == 0 || participants != nullptr, "run_update: no participant array");
   for (std::size_t i = 0; i < count; ++i) {
     DYNG_EXPECTS(participants[i] != nullptr, "run_update: participant ", i, " is null");

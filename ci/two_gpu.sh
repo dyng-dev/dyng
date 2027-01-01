@@ -6,6 +6,9 @@
 # of code on several parts"): every test with the labels `gpu` and `parts` of a CUDA build, with two
 # cards visible. On one card the same tests run in `ctest -L gpu`; only here do parts lie on
 # different cards, where a kernel that reads memory it must not read is stopped by the hardware.
+# Tests that need two cards for another reason have the labels too: a host thread that ends with work
+# under way on both, and a call that throws with work under way on the card that is not current (ADR
+# 0133).
 #
 #   ci/two_gpu.sh build/dev-cuda 1      # the build tree, and the test GPU (index or UUID)
 #

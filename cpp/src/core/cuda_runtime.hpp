@@ -73,6 +73,10 @@ struct cuda_device_properties {
  * Cheap when the device is already current (one cudaGetDevice). The library calls it at every
  * public entry that enqueues CUDA work, so a caller's current device never matters and is never
  * changed behind its back.
+ *
+ * It also marks the device as used by the calling thread: when that thread ends, it waits for its
+ * per-thread default stream on every device it used this way (ADR 0133; not the first thread of
+ * the process). Code that puts work on a stream without this guard is not covered.
  */
 class scoped_device {
  public:

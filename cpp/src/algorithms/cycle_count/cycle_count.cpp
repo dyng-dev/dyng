@@ -28,6 +28,7 @@
 #include "algorithms/cycle_count/problem.hpp"
 #include "algorithms/cycle_count/work_queue.hpp"
 #include "core/budget_counters.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "core/kernel_groups.hpp"
 #include "core/resources_access.hpp"
@@ -927,6 +928,7 @@ cycle_count::result cycle_count_compute(const resources& res,
                                         const cycle_count::options& opt) try {
   scoped_stage stage(res, "cycle_count.compute");
   detail::expect_supported_backend(res, "cycle_count::compute");
+  const drain_on_exception drain(res);  // an upload may be under way
   detail::expect_options(opt);
   detail::expect_graph(g, "cycle_count::compute");
   detail::graph_access::expect_placement(res, g, "cycle_count::compute");

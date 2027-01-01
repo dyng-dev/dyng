@@ -11,6 +11,7 @@
  *        (ADR 0041).
  */
 #include "core/budget_counters.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/resources_access.hpp"
 #include "core/staging.hpp"
 #include "hypergraph/capacity.hpp"
@@ -240,6 +241,7 @@ hypergraph<vertex_t, weight_t> hypergraph_access::build(
   if (slack) detail::hyper::validate_knobs(knobs);
   DYNG_EXPECTS(hyperedges.num_vertices >= 0, "hypergraph::from_hyperedges: num_vertices ",
                static_cast<std::int64_t>(hyperedges.num_vertices), " is negative");
+  const drain_on_exception drain(res);  // the arrays of a part of the store may be under way
   auto impl = std::make_unique<impl_type>();
   impl->props = props;
   impl->knobs = knobs;
@@ -303,6 +305,7 @@ template <typename vertex_t, typename weight_t>
 hypergraph<vertex_t, weight_t> hypergraph<vertex_t, weight_t>::clone(const resources& res) const
     try {
   const auto& self = readable(impl(), "hypergraph::clone");
+  const detail::drain_on_exception drain(res);  // a part of the copy may be under way
   auto copy = std::make_unique<impl_type>();
   copy->props = self.props;
   copy->version = self.version;
@@ -1200,6 +1203,7 @@ hyper_apply_summary hyper_transaction<vertex_t, weight_t>::commit(bool record_in
   // ---- The store phase (basic guarantee: a failure poisons the hypergraph).
   hyper_applied applied;
   hyper_apply_summary summary;
+  const drain_on_exception drain(res);  // an upload may be under way
   try {
     const container_scope container;  // the container's own work (budgets, I9)
     store.set_host_threads(resources_access::host_threads(res));
@@ -1305,6 +1309,12 @@ hyper_apply_summary hyper_transaction<vertex_t, weight_t>::commit(bool record_in
     // One read of the device error words, then the row views of the new state.
     store.finish_apply();
     store.signal_to(res);
+    if (state.home == backend::cuda) {
+      // The end of the batch for the caller (@sync): the upload of the inserted ids and the work on
+      // the line graph may still be under way. (An escher store waits in finish_apply(), but only
+      // for its own stream, and the upload is on the stream of `res`.)
+      res.synchronize();
+    }
     // The summary, built here: everything that allocates comes before the commit point.
     summary.inserted_hyperedges = static_cast<std::int64_t>(applied.inserted_ids.size());
     summary.deleted_hyperedges = static_cast<std::int64_t>(live_deletions.size());
@@ -1318,6 +1328,10 @@ hyper_apply_summary hyper_transaction<vertex_t, weight_t>::commit(bool record_in
     summary.inserted_ids = applied.inserted_ids;
   } catch (...) {
     state.poisoned = true;
+    try {
+      store.signal_to(res);  // the wait of `drain` includes the store's stream
+    } catch (...) {          // NOLINT(bugprone-empty-catch): the first exception counts
+    }
     throw;
   }
   // ---- The commit (no-throw: integer assignments, the weights written into reserved room, and

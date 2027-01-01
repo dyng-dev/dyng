@@ -18,6 +18,7 @@
 #include "algorithms/sssp/problem.hpp"
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "core/resources_access.hpp"
 #include "core/staging.hpp"
@@ -1069,6 +1070,7 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::clone(const resources
   DYNG_EXPECTS(impl_ != nullptr, "sssp::result: use of a moved-from result");
   detail::expect_not_poisoned(*impl_, "sssp::result::clone");
   detail::expect_supported_backend(res, "sssp::result::clone");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   auto copy = std::make_unique<state_type>();
   copy->source = impl_->source;
   copy->opt = impl_->opt;
@@ -1087,6 +1089,9 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::clone(const resources
     copy->device = res.device();
     copy->device_distances = buffer<distance_t>(res, n);
     copy->device_parents = buffer<vertex_t>(res, n);
+    // Size the handle's pooled workspace now, so the first update through `res` allocates no
+    // scratch memory. Before the copies: the wait after them is the end of the call (@sync).
+    (void)detail::lease_cuda_workspace<vertex_t>(res, static_cast<std::int64_t>(n));
     if (n > 0) {
       detail::copy_bytes(copy->device_distances.data(), memory_space::device,
                          impl_->distance_data(), from, n * sizeof(distance_t), stream, device);
@@ -1094,9 +1099,6 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::clone(const resources
                          from, n * sizeof(vertex_t), stream, device);
       res.synchronize();
     }
-    // Size the handle's pooled workspace now, so the first update through `res` allocates no
-    // scratch memory.
-    (void)detail::lease_cuda_workspace<vertex_t>(res, static_cast<std::int64_t>(n));
   } else {
     if (from_device) {
       copy->distances.resize(n);
@@ -1127,6 +1129,7 @@ result<vertex_t, distance_t> result<vertex_t, distance_t>::from_arrays(
     const options& opt) try {
   static_assert(std::is_same_v<distance_t, std::int64_t>, "sssp: distance_t must be int64_t");
   detail::expect_supported_backend(res, "sssp::result::from_arrays");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   detail::expect_options(opt);
   detail::expect_graph(g, opt, "sssp::result::from_arrays");
   detail::graph_access::expect_placement(res, g, "sssp::result::from_arrays");
@@ -1214,6 +1217,7 @@ sssp::result<vertex_t> sssp_compute(const resources& res,
                                     const graph<vertex_t, edge_t, weight_t>& g, vertex_t source,
                                     const sssp::options& opt) try {
   detail::expect_supported_backend(res, "sssp::compute");
+  const drain_on_exception drain(res);  // an upload may be under way
   scoped_stage stage(res, "sssp.compute");
   detail::expect_options(opt);
   detail::expect_graph(g, opt, "sssp::compute");

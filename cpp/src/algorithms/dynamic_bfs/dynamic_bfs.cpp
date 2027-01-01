@@ -12,6 +12,7 @@
 #include "algorithms/dynamic_bfs/problem.hpp"
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/drain_on_exception.hpp"
 #include "framework/composition.hpp"
 #include "framework/context.hpp"
 #include "framework/enactor.hpp"
@@ -323,6 +324,7 @@ memory_space result::space() const noexcept {
 result result::clone(const resources& res) const {
   const auto& st = detail::checked(impl_.get(), "dynamic_bfs::result::clone");
   detail::expect_backend(res, "dynamic_bfs::result::clone");
+  const detail::drain_on_exception drain(res);  // a copy may be under way
   auto copy = std::make_unique<detail::dynamic_bfs_state>();
   copy->opt = st.opt;
   copy->version = st.version;

@@ -20,6 +20,7 @@
  */
 #include "core/budget_counters.hpp"
 #include "core/cuda_runtime.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/resources_access.hpp"
 #include "hypergraph/capacity.hpp"
 #include "hypergraph/slack_csr/device_store.hpp"
@@ -322,6 +323,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     if (line_graph_.load(std::memory_order_relaxed)) return;
     const container_scope container;  // the container's own work (budgets, I9)
     const scoped_device guard(res_.device());
+    const drain_on_exception drain(res_);  // an upload may be under way
     slack_line_graph lg;
     {
       const scoped_stage stage(res_, "hypergraph.build");
@@ -334,6 +336,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     check_entries(lg, knobs_.entry_headroom);
     slack::build_device_h2h(dev_, host_model(), csr_of(lg), static_cast<int>(nodes),
                             knobs_.entry_headroom);
+    finish_views();  // the callers promise that their work has finished (@sync)
     pair_count_ = dev_.num_entries / 2;
     ++line_graph_builds_;
     line_graph_.store(true, std::memory_order_release);
@@ -344,6 +347,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     if (!row_views_built_) {
       const container_scope container;
       const scoped_device guard(res_.device());
+      const drain_on_exception drain(res_);  // an upload may be under way
       // h2v by key (the host model's layout, A's h2vRows), uploaded.
       const row_views host = host_->views();
       const auto bound = static_cast<std::size_t>(host.h2v.max_key) + 1;
@@ -412,6 +416,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     if (!h2h_built_) {
       const container_scope container;
       const scoped_device guard(res_.device());
+      const drain_on_exception drain(res_);  // an upload may be under way
       // The slack rows decoded to sorted, contiguous rows (HD9: a sorted view on request).
       const std::int64_t rows = host_->id_bound();
       const std::vector<std::vector<int>> sorted = slack::download_rows(
@@ -586,6 +591,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     if (!h2v_built_) {
       const container_scope container;
       const scoped_device guard(res_.device());
+      const drain_on_exception drain(res_);  // an upload may be under way
       array_view<const std::int64_t> p;
       array_view<const std::int32_t> c;
       host_->h2v_view(p, c);
@@ -605,6 +611,7 @@ class slack_device_store final : public incidence_store, public slack_access {
     if (!v2h_built_) {
       const container_scope container;
       const scoped_device guard(res_.device());
+      const drain_on_exception drain(res_);  // an upload may be under way
       array_view<const std::int64_t> p;
       array_view<const std::int64_t> c;
       host_->v2h_view(p, c);

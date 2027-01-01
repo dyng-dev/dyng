@@ -15,6 +15,7 @@
 #include "algorithms/label_propagation/problem.hpp"
 #include "algorithms/label_propagation/trace.hpp"
 #include "core/budget_counters.hpp"
+#include "core/drain_on_exception.hpp"
 #include "core/engine_checks.hpp"
 #include "core/kernel_groups.hpp"
 #include "core/resources_access.hpp"
@@ -1140,6 +1141,7 @@ template <typename vertex_t>
 result<vertex_t> result<vertex_t>::clone(const resources& res) const try {
   const auto& st = detail::checked(impl_.get(), "label_propagation::result::clone");
   detail::expect_backend(res, "label_propagation::result::clone");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   auto copy = std::make_unique<detail::label_propagation_state<vertex_t>>(st);
   const bool to_cuda = res.get_backend() == backend::cuda;
   if (to_cuda) {
@@ -1171,6 +1173,7 @@ void result<vertex_t>::reserve(const resources& res, std::size_t max_batch_verti
                                std::size_t max_batch_edges) try {
   auto& st = detail::checked(impl_.get(), "label_propagation::result::reserve");
   detail::expect_backend(res, "label_propagation::result::reserve");
+  const detail::drain_on_exception drain(res);  // an upload may be under way
   st.reserved_vertices = std::max(st.reserved_vertices, max_batch_vertices);
   st.reserved_edges = std::max(st.reserved_edges, max_batch_edges);
   // The pooled workspace of `res`, sized now (the original's setup sizes its buffers once).
@@ -1188,6 +1191,7 @@ void result<vertex_t>::reserve(const resources& res, std::size_t max_batch_verti
                      .template acquire<detail::lp_cuda::operators_workspace>(res);
       ops->reserve(res, st.cuda->capacity);
     }
+    res.synchronize();  // the end of the call (@sync): a new workspace is cleared on the device
     return;
   }
   auto lease = detail::resources_access::workspaces(res)

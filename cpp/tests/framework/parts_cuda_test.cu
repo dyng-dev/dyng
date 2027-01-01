@@ -3,10 +3,10 @@
 /**
  * @file parts_cuda_test.cu
  * @brief The parts of a run (framework/parts.hpp) on cards: their streams, blocks and memory, what
- *        an array waits for, the poison, the accesses of parts_test.cpp in kernels, the report and
- *        the counters, and kernels that wait: for a word of the host, and those of p = 1, 2, 4 and 8
- *        parts for each other. The tests with parts on two cards skip if they cannot lie there
- *        (parts_support.hpp).
+ *        an array and an exception wait for, the poison, the accesses of parts_test.cpp in kernels,
+ *        the report and the counters, and kernels that wait: for a word of the host, and those of
+ *        p = 1, 2, 4 and 8 parts for each other. The tests with parts on two cards skip if they
+ *        cannot lie there (parts_support.hpp).
  */
 #include "core/resources_access.hpp"
 #include "framework/parts_support.hpp"
@@ -14,6 +14,7 @@
 #include "framework/workspace.hpp"
 #include "operators/cuda_execution.cuh"
 #include "support/test_seeds.hpp"
+#include "support/thread_end.hpp"
 #include "util/cuda_check.hpp"
 
 #include <dyng/core/buffer.hpp>
@@ -33,6 +34,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -143,9 +145,9 @@ __global__ void slow_copy_kernel(const std::uint32_t* from, std::uint32_t* to, s
 
 /// Queues slow_copy_kernel and does not wait for it, also in a build that checks every kernel.
 void queue_slow_copy(const dyng::resources& res, const std::uint32_t* from, std::uint32_t* to,
-                     std::uint32_t n) {
+                     std::uint32_t n, long long cycles = a_while) {
   const scoped_device guard(res.device());
-  slow_copy_kernel<<<1, 256, 0, native(res)>>>(from, to, n, a_while);
+  slow_copy_kernel<<<1, 256, 0, native(res)>>>(from, to, n, cycles);
   DYNG_CUDA_TRY(cudaGetLastError());
 }
 
@@ -687,6 +689,108 @@ TEST(CudaApiErrors, AnArrayThatDoesNotFitTrimsAllPoolsFirst) {
     EXPECT_LT(group.held_bytes(0), small_arrays);
   }
   use_all_pools(group, 1000);  // the group goes on
+}
+
+// ------------------------------------------------------------------------------------------------
+// Exceptions, and the end of a host thread (ADR 0133)
+// ------------------------------------------------------------------------------------------------
+
+/// Whether nothing is under way on the stream of a part.
+bool is_idle(const part_group& group, int part) {
+  const scoped_device guard(group.device(part));
+  return cudaStreamQuery(native(group.res(part))) == cudaSuccess;
+}
+
+/// An exception leaves the scope of a guard while a kernel of every part runs. One of them takes much
+/// longer than the others, each in turn: a guard that forgets this part is noticed, whichever it is.
+void expect_an_exception_waits_for_all_parts(const std::vector<int>& devices) {
+  constexpr std::uint32_t n = 1000;
+  SCOPED_TRACE("parts on " + placement_name(devices));
+  auto group = make_group(devices);
+  auto from = group.make_array<std::uint32_t>("from", part_access::own, same_size(devices, n));
+  auto to = group.make_array<std::uint32_t>("to", part_access::own, same_size(devices, n));
+  for (int longest = 0; longest < group.num_parts(); ++longest) {
+    SCOPED_TRACE("the longest kernel is that of part " + std::to_string(longest));
+    try {
+      const framework::drain_parts_on_exception drain(group);
+      for (int part = 0; part < group.num_parts(); ++part) {
+        queue_slow_copy(group.res(part), from.own(part).data(), to.own(part).data(), n,
+                        part == longest ? a_while : a_while / 20);
+      }
+      throw std::runtime_error("of the test");
+    } catch (const std::runtime_error&) {
+      for (int part = 0; part < group.num_parts(); ++part) {
+        EXPECT_TRUE(is_idle(group, part)) << "a kernel of part " << part << " is under way";
+      }
+    }
+    group.synchronize();
+  }
+}
+
+TEST(PartsOnCards, AnExceptionWaitsForAllParts) {
+  DYNG_NEED_CARDS(1);
+  expect_an_exception_waits_for_all_parts({0, 0, 0});
+}
+
+TEST(PartsOnTwoCards, AnExceptionWaitsForAllParts) {
+  DYNG_NEED_CARDS(2);
+  expect_an_exception_waits_for_all_parts({0, 1, 0});
+  expect_an_exception_waits_for_all_parts({1, 0});
+}
+
+// The piece on one card is filled behind a kernel, and the one on the other card is more than the
+// driver gives. (On one card the group waits before it tries once more, so nothing is left to see.)
+TEST(CudaApiErrors, AnArrayThatFailsHasWaitedForItsFirstPieces) {
+  DYNG_NEED_CARDS(2);
+  constexpr std::uint32_t n = 1 << 16;
+  constexpr std::size_t too_much = std::size_t{1} << 40;
+  auto group = make_group({0, 1});
+  dyng::buffer<std::uint32_t> from(group.res(0), n);
+  dyng::buffer<std::uint32_t> to(group.res(0), n);
+  queue_slow_copy(group.res(0), from.data(), to.data(), n);
+  EXPECT_THROW(
+      (void)group.make_array<unsigned char>("huge", part_access::peers_write, {n, too_much}),
+      dyng::out_of_memory_error);
+  EXPECT_TRUE(is_idle(group, 0)) << "the first piece is under way";
+}
+
+/// A host thread takes memory on its default stream, starts a kernel on the stream of every part and
+/// ends. The kernels run until the host lets them go, which it does when the thread has ended. If the
+/// thread waited for a part, that kernel would run into its limit and never see the flag.
+void expect_a_thread_ends_beside_its_parts(const std::vector<int>& devices) {
+  constexpr std::size_t bytes = 1000;
+  constexpr long long limit = 6'000'000'000;  // about 3.5 s
+  auto group = make_group(devices);
+  std::uint32_t* words = nullptr;  // the flag, and what the kernel of each part saw
+  DYNG_CUDA_TRY(
+      cudaHostAlloc(&words, (1 + devices.size()) * sizeof(std::uint32_t), cudaHostAllocPortable));
+  std::fill_n(words, 1 + devices.size(), 0U);
+  dyng::test::run_in_a_thread("a thread that used parts", [&] {
+    for (int part = 0; part < group.num_parts(); ++part) {
+      dyng::memory_resource_ref memory = group.res(part).memory();
+      memory.deallocate_sync(memory.allocate_sync(bytes, 8), bytes, 8);
+      const scoped_device guard(group.device(part));
+      wait_for_host_kernel<<<1, 1, 0, native(group.res(part))>>>(words, words + 1 + part, limit);
+      DYNG_CUDA_TRY(cudaGetLastError());
+    }
+  });
+  framework::store_word_now(words, 1U);
+  group.synchronize();
+  for (int part = 0; part < group.num_parts(); ++part) {
+    EXPECT_EQ(framework::load_word_now(words + 1 + part), 1U)
+        << "the thread waited for the kernel of part " << part;
+  }
+  DYNG_CUDA_TRY(cudaFreeHost(words));
+}
+
+TEST(PartsOnCards, AThreadEndsWhileItsPartsWork) {
+  DYNG_NEED_CARDS(1);
+  expect_a_thread_ends_beside_its_parts({0, 0});
+}
+
+TEST(PartsOnTwoCards, AThreadEndsWhileItsPartsWork) {
+  DYNG_NEED_CARDS(2);
+  expect_a_thread_ends_beside_its_parts({0, 1});
 }
 
 /// The workspace of a part is new memory again after poison_scratch(), as in parts_test.cpp.
